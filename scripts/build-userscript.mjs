@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_DIR = path.join(ROOT_DIR, 'extension');
-const USERSCRIPT_PATH = path.join(ROOT_DIR, 'userscript', 'gemini-optimize.user.js');
+const USERSCRIPT_PATH = path.join(ROOT_DIR, 'userscript', 'gemini-web-optimization.user.js');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const AUTOBOOT_MARKER = '// __GEM_STREAM_BOOST_AUTOBOOT__';
@@ -20,8 +20,8 @@ function readText(filePath) {
 function buildUserscriptHeader(manifest) {
   return [
     '// ==UserScript==',
-    '// @name         gemini-optimize',
-    '// @namespace    local.gemini.optimize',
+    '// @name         gemini-web-optimization',
+    '// @namespace    local.gemini.web.optimization',
     `// @version      ${manifest.version}`,
     `// @description  ${manifest.description}`,
     '// @match        https://gemini.google.com/*',
@@ -102,11 +102,11 @@ function run() {
 
   if (args.has('--check')) {
     if (!fs.existsSync(USERSCRIPT_PATH)) {
-      throw new Error('userscript/gemini-optimize.user.js is missing. Run `npm run build`.');
+      throw new Error('userscript/gemini-web-optimization.user.js is missing. Run `npm run build`.');
     }
     const existing = readText(USERSCRIPT_PATH);
     if (existing !== generated) {
-      throw new Error('userscript/gemini-optimize.user.js is out of sync with extension/. Run `npm run build`.');
+      throw new Error('userscript/gemini-web-optimization.user.js is out of sync with extension/. Run `npm run build`.');
     }
     checkSyntax(USERSCRIPT_PATH);
     console.log(`check ok (v${manifest.version})`);
@@ -116,11 +116,11 @@ function run() {
   fs.mkdirSync(path.dirname(USERSCRIPT_PATH), { recursive: true });
   fs.writeFileSync(USERSCRIPT_PATH, generated, 'utf8');
   checkSyntax(USERSCRIPT_PATH);
-  console.log(`built userscript/gemini-optimize.user.js (v${manifest.version})`);
+  console.log(`built userscript/gemini-web-optimization.user.js (v${manifest.version})`);
 
   if (args.has('--pack')) {
     fs.mkdirSync(DIST_DIR, { recursive: true });
-    const zipName = `gemini-optimize-extension-v${manifest.version}.zip`;
+    const zipName = `gemini-web-optimization-extension-v${manifest.version}.zip`;
     const zipPath = path.join(DIST_DIR, zipName);
     if (fs.existsSync(zipPath)) fs.rmSync(zipPath);
     execFileSync('zip', ['-qr', zipPath, '.'], { cwd: EXT_DIR, stdio: 'inherit' });

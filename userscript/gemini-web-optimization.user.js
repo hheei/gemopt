@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         gemini-optimize
-// @namespace    local.gemini.optimize
+// @name         gemini-web-optimization
+// @namespace    local.gemini.web.optimization
 // @version      2.9.0
 // @description  Eliminate Gemini O(N^2) streaming freeze & memory bloat, auto-fold off-screen turns & blocks, quick-jump minimap, widen reading area, and fix NotebookLM KaTeX math
 // @match        https://gemini.google.com/*
