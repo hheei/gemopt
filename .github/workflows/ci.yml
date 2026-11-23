@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify extension and generated userscript are in sync
+        run: npm run check
+      - name: Package Chrome extension zip
+        run: npm run pack
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-optimize-artifacts
+          path: |
+            dist/*.zip
+            userscript/gemini-optimize.user.js

@@ -1,0 +1,652 @@
+function installGeminiStreamOptimizer(pageWin) {
+  if (!pageWin || typeof pageWin !== 'object') return null;
+  if (typeof pageWin.__gemStreamBoostCleanup === 'function') {
+    try {
+      pageWin.__gemStreamBoostCleanup();
+    } catch {
+      // Ignore stale cleanup error.
+    }
+  }
+
+  const pageDoc = pageWin.document || document;
+  const pageLoc = pageWin.location || location;
+  const perf = pageWin.performance || performance;
+  const VOID_TAGS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
+    'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+  ]);
+  const STANDARD_KATEX_MACROS = new Set(['\\label', '\u00b7']);
+  const GEMINI_KATEX_MACROS = {
+    '\\label': { tokens: [{ text: '\\relax' }], numArgs: 1 },
+    '\u00b7': '\\TextOrMath{\u22c5}{\\cdotp}',
+  };
+  const teardowns = [];
+  const cacheResetters = [];
+  let stopped = false;
+  let retryTimer = null;
+  let idleSweepTimer = null;
+  let lastHref = pageLoc.href;
+
+  function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function lruSet(map, key, val, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
+  function checkRouteChange() {
+    if (pageLoc.href === lastHref) return;
+    lastHref = pageLoc.href;
+    for (let i = 0; i < cacheResetters.length; i++) {
+      cacheResetters[i](true);
+    }
+  }
+
+  function scheduleIdleSweep() {
+    if (idleSweepTimer !== null) pageWin.clearTimeout(idleSweepTimer);
+    idleSweepTimer = pageWin.setTimeout(() => {
+      idleSweepTimer = null;
+      if (stopped) return;
+      for (let i = 0; i < cacheResetters.length; i++) {
+        cacheResetters[i](false);
+      }
+      try {
+        if (perf.getEntriesByType('mark').length > 100) perf.clearMarks();
+        if (perf.getEntriesByType('measure').length > 100) perf.clearMeasures();
+      } catch {
+        // Ignore Performance timeline API errors.
+      }
+    }, 10000);
+  }
+
+  function installKatexCache() {
+    const katexObj = pageWin.katex;
+    if (!katexObj || typeof katexObj.render !== 'function') return false;
+    if (katexObj.render.__gemPatched) return true;
+
+    const origRender = katexObj.render;
+    const katexCache = new Map();
+    cacheResetters.push((full) => {
+      if (full) katexCache.clear();
+    });
+
+    function isStandardMacros(macros) {
+      if (!macros || typeof macros !== 'object') return true;
+      for (const key in macros) {
+        if (Object.prototype.hasOwnProperty.call(macros, key) && !STANDARD_KATEX_MACROS.has(key)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function cachedRender(tex, el, opts) {
+      if (
+        typeof tex !== 'string' ||
+        !el ||
+        el.nodeType !== 1 ||
+        tex.length > 2048 ||
+        (opts && !isStandardMacros(opts.macros))
+      ) {
+        return origRender.call(this, tex, el, opts);
+      }
+
+      const key =
+        `${opts && opts.displayMode ? 1 : 0}|` +
+        `${(opts && opts.output) || 'htmlAndMathml'}|` +
+        `${(opts && opts.errorColor) || ''}|` +
+        `${opts && opts.throwOnError ? 1 : 0}\0${tex}`;
+
+      const cached = lruGet(katexCache, key);
+      if (cached) {
+        el.textContent = '';
+        el.appendChild(cached.cloneNode(true));
+        return;
+      }
+
+      origRender.call(this, tex, el, opts);
+      if (el.childNodes.length > 0 && (!el.querySelector || !el.querySelector('.katex-error'))) {
+        const frag = pageDoc.createDocumentFragment();
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+          frag.appendChild(n.cloneNode(true));
+        }
+        lruSet(katexCache, key, frag, 600);
+      }
+    }
+
+    cachedRender.__gemPatched = true;
+    try {
+      katexObj.render = cachedRender;
+      teardowns.push(() => {
+        if (katexObj.render === cachedRender) katexObj.render = origRender;
+        katexCache.clear();
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Rehydrate dehydrated off-screen math elements on demand via page KaTeX in MAIN world.
+  function onRehydrateMath(ev) {
+    const root = ev && ev.target instanceof Element ? ev.target : pageDoc;
+    const katexObj = pageWin.katex;
+    if (!katexObj || typeof katexObj.render !== 'function') return;
+    const nodes = root.querySelectorAll('[data-gem-dehydrated="1"]');
+    for (let i = 0; i < nodes.length; i++) {
+      const m = nodes[i];
+      const tex = m.getAttribute('data-math');
+      if (tex !== null) {
+        try {
+          katexObj.render(tex, m, {
+            displayMode: m.classList.contains('math-block'),
+            output: 'htmlAndMathml',
+            throwOnError: false,
+            errorColor: 'currentColor',
+            macros: GEMINI_KATEX_MACROS,
+          });
+        } catch {
+          // Leave text fallback if KaTeX render throws unexpectedly.
+        }
+      }
+      delete m.dataset.gemDehydrated;
+    }
+  }
+  pageDoc.addEventListener('__gem-rehydrate-math', onRehydrateMath, true);
+  teardowns.push(() => pageDoc.removeEventListener('__gem-rehydrate-math', onRehydrateMath, true));
+
+  function installReplaceWithFastPath() {
+    const ElProto = pageWin.Element && pageWin.Element.prototype;
+    if (!ElProto || typeof ElProto.replaceWith !== 'function') return;
+    if (ElProto.replaceWith.__gemPatched) return;
+
+    const origReplaceWith = ElProto.replaceWith;
+    function fastReplaceWith(first) {
+      if (
+        arguments.length === 1 &&
+        this &&
+        this.isConnected &&
+        first &&
+        first.nodeType === 1 &&
+        this.tagName === first.tagName &&
+        this.classList &&
+        (this.classList.contains('math-inline') || this.classList.contains('math-block')) &&
+        !this.classList.contains('pending') &&
+        !this.classList.contains('animating') &&
+        !first.classList.contains('pending') &&
+        !first.classList.contains('animating')
+      ) {
+        const dmA = this.getAttribute('data-math');
+        if (
+          dmA !== null &&
+          dmA === first.getAttribute('data-math') &&
+          this.getAttribute('data-index-in-node') === first.getAttribute('data-index-in-node') &&
+          this.children.length === first.children.length &&
+          (this.firstElementChild ? this.firstElementChild.className : '') ===
+            (first.firstElementChild ? first.firstElementChild.className : '') &&
+          !this.querySelector('response-element') &&
+          !first.querySelector('response-element')
+        ) {
+          return;
+        }
+      }
+      return origReplaceWith.apply(this, arguments);
+    }
+
+    fastReplaceWith.__gemPatched = true;
+    ElProto.replaceWith = fastReplaceWith;
+    teardowns.push(() => {
+      if (ElProto.replaceWith === fastReplaceWith) ElProto.replaceWith = origReplaceWith;
+    });
+  }
+
+  function splitTopLevelHtml(str) {
+    if (/<(?:script|style)[\s>]/i.test(str)) return null;
+    const ends = [];
+    const len = str.length;
+    let i = 0;
+    let depth = 0;
+    let blockStart = -1;
+    let lastCommitted = 0;
+
+    while (i < len) {
+      const lt = str.indexOf('<', i);
+      if (lt === -1) break;
+      if (str.startsWith('<!--', lt)) {
+        const cEnd = str.indexOf('-->', lt + 4);
+        if (cEnd === -1) return null;
+        i = cEnd + 3;
+        continue;
+      }
+      if (depth === 0 && lt > lastCommitted) {
+        ends.push(lt);
+        lastCommitted = lt;
+      }
+      const isClose = str.charCodeAt(lt + 1) === 47;
+      let j = lt + (isClose ? 2 : 1);
+      while (j < len) {
+        const c = str.charCodeAt(j);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 62 || c === 47) break;
+        j++;
+      }
+      const tag = str.slice(lt + (isClose ? 2 : 1), j).toLowerCase();
+      let k = j;
+      let quote = 0;
+      while (k < len) {
+        const c = str.charCodeAt(k);
+        if (quote) {
+          if (c === quote) quote = 0;
+        } else if (c === 34 || c === 39) {
+          quote = c;
+        } else if (c === 62) {
+          break;
+        }
+        k++;
+      }
+      if (k >= len) return null;
+      const selfClose = str.charCodeAt(k - 1) === 47 || VOID_TAGS.has(tag);
+      if (isClose) {
+        if (depth === 0) return null;
+        depth--;
+        if (depth === 0 && blockStart !== -1) {
+          ends.push(k + 1);
+          lastCommitted = k + 1;
+          blockStart = -1;
+        }
+      } else if (tag) {
+        if (depth === 0) {
+          if (blockStart === -1) blockStart = lt;
+          if (selfClose) {
+            ends.push(k + 1);
+            lastCommitted = k + 1;
+            blockStart = -1;
+          } else {
+            depth = 1;
+          }
+        } else if (!selfClose) {
+          depth++;
+        }
+      }
+      i = k + 1;
+    }
+    if (depth !== 0) return null;
+    if (lastCommitted < len) ends.push(len);
+    if (ends.length === 0) return null;
+    return ends;
+  }
+
+  function getTrustedPolicy() {
+    if (pageWin.__gemOptTtPolicy !== undefined) return pageWin.__gemOptTtPolicy;
+    let policy = null;
+    try {
+      if (pageWin.trustedTypes && typeof pageWin.trustedTypes.createPolicy === 'function') {
+        policy = pageWin.trustedTypes.createPolicy('__gemOptSafeHtml', { createHTML: (s) => s });
+      }
+    } catch {
+      policy = null;
+    }
+    pageWin.__gemOptTtPolicy = policy;
+    return policy;
+  }
+
+  function createIncrementalHtmlTransform({ invokeRaw, canSkipBlock }) {
+    const MAX_BLOCK_ENTRIES = 400;
+    const MAX_BLOCK_CHARS = 1500000;
+    const exactCache = new Map();
+    const blockCache = new Map();
+    const prefixSlots = [];
+    let blockChars = 0;
+    let safeProto = null;
+    let safeProp = null;
+    let safeInitDone = false;
+
+    cacheResetters.push((full) => {
+      prefixSlots.length = 0;
+      exactCache.clear();
+      if (full) {
+        blockCache.clear();
+        blockChars = 0;
+      }
+    });
+
+    function getBlockCached(key) {
+      if (!blockCache.has(key)) return undefined;
+      const val = blockCache.get(key);
+      blockCache.delete(key);
+      blockCache.set(key, val);
+      return val;
+    }
+
+    function setBlockCached(key, val) {
+      if (key.length > 65536 || val.length > 65536) return;
+      const cost = key.length + val.length;
+      if (blockCache.has(key)) {
+        const prev = blockCache.get(key);
+        blockChars -= key.length + prev.length;
+        blockCache.delete(key);
+      }
+      blockCache.set(key, val);
+      blockChars += cost;
+      while (blockCache.size > MAX_BLOCK_ENTRIES || blockChars > MAX_BLOCK_CHARS) {
+        const oldestKey = blockCache.keys().next().value;
+        const oldestVal = blockCache.get(oldestKey);
+        blockCache.delete(oldestKey);
+        blockChars -= oldestKey.length + oldestVal.length;
+      }
+    }
+
+    function inspectSafeResult(res) {
+      if (safeInitDone && safeProto && safeProp) return;
+      if (res && typeof res === 'object') {
+        const keys = Object.keys(res);
+        if (keys.length === 1) {
+          safeProto = Object.getPrototypeOf(res);
+          safeProp = keys[0];
+          safeInitDone = true;
+        }
+      }
+    }
+
+    function wrapSafeHtml(htmlStr) {
+      const policy = getTrustedPolicy();
+      const inner = policy ? policy.createHTML(htmlStr) : htmlStr;
+      if (!safeProto || !safeProp) return null;
+      const obj = Object.create(safeProto);
+      obj[safeProp] = inner;
+      return obj;
+    }
+
+    function processBlock(ctxArgs, blockStr, passSafeObj) {
+      if (canSkipBlock && canSkipBlock(blockStr)) return blockStr;
+      const hit = getBlockCached(blockStr);
+      if (hit !== undefined) return hit;
+      const arg = passSafeObj ? wrapSafeHtml(blockStr) || blockStr : blockStr;
+      const outObj = invokeRaw(ctxArgs, arg);
+      inspectSafeResult(outObj);
+      const outStr = String(outObj);
+      setBlockCached(blockStr, outStr);
+      return outStr;
+    }
+
+    function recordSlot(rawStr, ends, outBlocks) {
+      prefixSlots.unshift({ rawStr, ends, outBlocks });
+      if (prefixSlots.length > 2) prefixSlots.pop();
+    }
+
+    function findMatchingPrefixSlot(rawStr) {
+      for (let s = 0; s < prefixSlots.length; s++) {
+        const slot = prefixSlots[s];
+        const ends = slot.ends;
+        for (let k = ends.length - 1; k >= 0; k--) {
+          const p = ends[k];
+          if (p >= 512 && rawStr.length >= p && rawStr.slice(0, p) === slot.rawStr.slice(0, p)) {
+            return { slot, k, p };
+          }
+        }
+      }
+      return null;
+    }
+
+    return function transform(ctxArgs, htmlInput) {
+      checkRouteChange();
+      const inputIsSafeObj = Boolean(htmlInput && typeof htmlInput === 'object');
+      if (inputIsSafeObj) inspectSafeResult(htmlInput);
+      const rawStr = typeof htmlInput === 'string' ? htmlInput : htmlInput ? String(htmlInput) : '';
+      if (rawStr.length < 4096) {
+        const direct = invokeRaw(ctxArgs, htmlInput);
+        inspectSafeResult(direct);
+        return direct;
+      }
+
+      scheduleIdleSweep();
+      const exactHit = lruGet(exactCache, rawStr);
+      if (exactHit !== undefined) {
+        const wrapped = wrapSafeHtml(exactHit);
+        if (wrapped) return wrapped;
+      }
+
+      if (!safeInitDone) {
+        const direct = invokeRaw(ctxArgs, htmlInput);
+        inspectSafeResult(direct);
+        lruSet(exactCache, rawStr, String(direct), 4);
+        return direct;
+      }
+
+      const prefixMatch = findMatchingPrefixSlot(rawStr);
+      if (prefixMatch) {
+        const { slot, k, p } = prefixMatch;
+        const tail = rawStr.slice(p);
+        const ends = slot.ends.slice(0, k + 1);
+        const outBlocks = slot.outBlocks.slice(0, k + 1);
+        if (tail.length > 0) {
+          const tailEnds = splitTopLevelHtml(tail);
+          if (!tailEnds) return invokeRaw(ctxArgs, htmlInput);
+          let start = 0;
+          for (let t = 0; t < tailEnds.length; t++) {
+            const end = tailEnds[t];
+            const blockStr = tail.slice(start, end);
+            ends.push(p + end);
+            outBlocks.push(processBlock(ctxArgs, blockStr, inputIsSafeObj));
+            start = end;
+          }
+        }
+        const joined = outBlocks.join('');
+        recordSlot(rawStr, ends, outBlocks);
+        lruSet(exactCache, rawStr, joined, 4);
+        return wrapSafeHtml(joined) || invokeRaw(ctxArgs, htmlInput);
+      }
+
+      const ends = splitTopLevelHtml(rawStr);
+      if (!ends || ends.length < 2) {
+        const direct = invokeRaw(ctxArgs, htmlInput);
+        lruSet(exactCache, rawStr, String(direct), 4);
+        return direct;
+      }
+
+      const outBlocks = new Array(ends.length);
+      let start = 0;
+      for (let i = 0; i < ends.length; i++) {
+        const end = ends[i];
+        outBlocks[i] = processBlock(ctxArgs, rawStr.slice(start, end), inputIsSafeObj);
+        start = end;
+      }
+      const joined = outBlocks.join('');
+      recordSlot(rawStr, ends, outBlocks);
+      lruSet(exactCache, rawStr, joined, 4);
+      return wrapSafeHtml(joined) || invokeRaw(ctxArgs, htmlInput);
+    };
+  }
+
+  let sanPatched = false;
+  let zzfPatched = false;
+  let z5bPatched = false;
+
+  function hasSetWith(obj, a, b) {
+    if (!obj || typeof obj !== 'object') return false;
+    for (const k of Object.keys(obj)) {
+      const sub = obj[k];
+      if (!sub || typeof sub !== 'object') continue;
+      for (const sk of Object.keys(sub)) {
+        const val = sub[sk];
+        if (val instanceof Set && val.has(a) && val.has(b)) return true;
+      }
+    }
+    return false;
+  }
+
+  function installClosureHooks() {
+    const ns = pageWin.default_BardChatUi;
+    if (!ns || typeof ns !== 'object') return false;
+
+    const keys = Object.keys(ns);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const val = ns[key];
+      if (!sanPatched && val && typeof val === 'object' && typeof val.sanitize === 'function') {
+        if (hasSetWith(val, 'data-math', 'data-citation-layout') && !val.sanitize.__gemPatched) {
+          const origSanitize = val.sanitize;
+          const incSanitize = createIncrementalHtmlTransform({
+            invokeRaw: (_ctx, str) => origSanitize.call(val, str),
+            canSkipBlock: null,
+          });
+          const wrappedSanitize = function (input) {
+            return incSanitize(null, input);
+          };
+          wrappedSanitize.__gemPatched = true;
+          val.sanitize = wrappedSanitize;
+          sanPatched = true;
+          teardowns.push(() => {
+            if (val.sanitize === wrappedSanitize) val.sanitize = origSanitize;
+          });
+        }
+        continue;
+      }
+
+      if (typeof val === 'function' && key.length <= 5 && (!zzfPatched || !z5bPatched)) {
+        let src = '';
+        try {
+          src = Function.prototype.toString.call(val);
+        } catch {
+          continue;
+        }
+        if (!zzfPatched && src.includes('.math-inline[data-math]') && src.includes('.katex-mathml > math')) {
+          if (!val.__gemPatched) {
+            const origZZf = val;
+            const incZZf = createIncrementalHtmlTransform({
+              invokeRaw: (xtObj, str) => origZZf(xtObj, str),
+              canSkipBlock: (block) => !block.includes('data-math'),
+            });
+            const wrappedZZf = function (xtObj, safeHtml) {
+              return incZZf(xtObj, safeHtml);
+            };
+            wrappedZZf.__gemPatched = true;
+            ns[key] = wrappedZZf;
+            zzfPatched = true;
+            teardowns.push(() => {
+              if (ns[key] === wrappedZZf) ns[key] = origZZf;
+            });
+          }
+        } else if (
+          !z5bPatched &&
+          src.length < 300 &&
+          src.includes('requestAnimationFrame') &&
+          src.includes('setTimeout') &&
+          src.includes('clearTimeout')
+        ) {
+          if (!val.__gemPatched) {
+            const origZ5b = val;
+            let lastCostMs = 0;
+            let heavyUntil = 0;
+            let lastInputTs = 0;
+            const markInput = () => {
+              lastInputTs = perf.now();
+            };
+            pageWin.addEventListener('pointerdown', markInput, { passive: true, capture: true });
+            pageWin.addEventListener('keydown', markInput, { passive: true, capture: true });
+
+            const wrappedZ5b = function (cb) {
+              const now = perf.now();
+              const inHeavyStream = now < heavyUntil && now - lastInputTs > 220;
+              const wrappedCb = () => {
+                const t0 = perf.now();
+                try {
+                  cb();
+                } finally {
+                  lastCostMs = perf.now() - t0;
+                  if (lastCostMs >= 24) heavyUntil = perf.now() + 2000;
+                }
+              };
+              if (!inHeavyStream) {
+                return origZ5b(wrappedCb);
+              }
+              const delay = Math.min(240, Math.max(60, Math.round(lastCostMs * 1.5)));
+              let fired = false;
+              const tid = pageWin.setTimeout(() => {
+                if (fired) return;
+                fired = true;
+                wrappedCb();
+              }, delay);
+              return () => {
+                if (fired) return;
+                fired = true;
+                pageWin.clearTimeout(tid);
+              };
+            };
+            wrappedZ5b.__gemPatched = true;
+            ns[key] = wrappedZ5b;
+            z5bPatched = true;
+            teardowns.push(() => {
+              if (ns[key] === wrappedZ5b) ns[key] = origZ5b;
+              pageWin.removeEventListener('pointerdown', markInput, { capture: true });
+              pageWin.removeEventListener('keydown', markInput, { capture: true });
+            });
+          }
+        }
+      }
+    }
+    return sanPatched && zzfPatched && z5bPatched;
+  }
+
+  installReplaceWithFastPath();
+  let katexDone = installKatexCache();
+  let closureDone = installClosureHooks();
+
+  if (!katexDone || !closureDone) {
+    let attempts = 0;
+    retryTimer = pageWin.setInterval(() => {
+      if (stopped) return;
+      attempts++;
+      if (!katexDone) katexDone = installKatexCache();
+      if (!closureDone) closureDone = installClosureHooks();
+      if ((katexDone && closureDone) || attempts >= 40) {
+        pageWin.clearInterval(retryTimer);
+        retryTimer = null;
+      }
+    }, 400);
+  }
+
+  const cleanup = () => {
+    stopped = true;
+    if (retryTimer !== null) {
+      pageWin.clearInterval(retryTimer);
+      retryTimer = null;
+    }
+    if (idleSweepTimer !== null) {
+      pageWin.clearTimeout(idleSweepTimer);
+      idleSweepTimer = null;
+    }
+    while (teardowns.length) {
+      const fn = teardowns.pop();
+      try {
+        fn();
+      } catch {
+        // Ignore teardown error.
+      }
+    }
+    for (let i = 0; i < cacheResetters.length; i++) {
+      cacheResetters[i](true);
+    }
+    if (pageWin.__gemStreamBoostCleanup === cleanup) {
+      delete pageWin.__gemStreamBoostCleanup;
+    }
+  };
+  pageWin.__gemStreamBoostCleanup = cleanup;
+  return cleanup;
+}
+
+// __GEM_STREAM_BOOST_AUTOBOOT__
+if (typeof window !== 'undefined' && window.location && window.location.hostname === 'gemini.google.com') {
+  if (document.documentElement.dataset.gemStreamBoost !== '0') {
+    installGeminiStreamOptimizer(window);
+  }
+}

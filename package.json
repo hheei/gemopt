@@ -1,0 +1,12 @@
+{
+  "name": "gemini-optimize",
+  "version": "2.9.0",
+  "private": true,
+  "description": "Eliminate Gemini O(N^2) streaming freeze & memory bloat, auto-fold off-screen turns & blocks, quick-jump minimap, widen reading area, and fix NotebookLM KaTeX math",
+  "scripts": {
+    "build": "node scripts/build-userscript.mjs",
+    "check": "node scripts/build-userscript.mjs --check",
+    "pack": "node scripts/build-userscript.mjs --pack"
+  },
+  "license": "MIT"
+}

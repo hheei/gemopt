@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Optimize",
+  "version": "2.9.0",
+  "description": "Eliminate Gemini O(N^2) streaming freeze & memory bloat, auto-fold off-screen turns & blocks, quick-jump minimap, widen reading area, and fix NotebookLM KaTeX math",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "Gemini Optimize — 切換自動折疊",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["stream-boost.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://gemini.google.com/*", "https://notebook.google.com/*"],
+      "js": ["vendor/katex.min.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
