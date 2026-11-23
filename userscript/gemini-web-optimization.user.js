@@ -136,6 +136,48 @@
     }
   `;
 
+  const KATEX_DISPLAY_TAG_CSS = `
+    .katex-display:has(> .katex > .katex-html > .tag),
+    .katex-display:has(> .katex > .katex-html > .tag) > .katex {
+      min-width: max-content !important;
+      width: 100% !important;
+    }
+    .katex-display > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) {
+      display: inline-flex !important;
+      align-items: baseline !important;
+      min-width: 100% !important;
+      width: auto !important;
+    }
+    .katex-display > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) > * {
+      flex: 0 0 auto !important;
+    }
+    .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) > :first-child {
+      margin-left: auto !important;
+    }
+    .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) > .tag {
+      position: static !important;
+      margin-left: auto !important;
+      padding-left: 1.5em !important;
+      padding-right: 0.25em !important;
+    }
+    .katex-display.leqno > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) > :nth-last-child(2) {
+      margin-right: auto !important;
+    }
+    .katex-display.leqno > .katex > .katex-html:has(> .tag):not(:has(> .mspace.newline)) > .tag {
+      position: static !important;
+      order: -1 !important;
+      margin-right: auto !important;
+      padding-right: 1.5em !important;
+      padding-left: 0.25em !important;
+    }
+    .katex-display > .katex > .katex-html:has(> .tag):has(> .mspace.newline) {
+      min-width: max-content !important;
+      width: 100% !important;
+      padding-inline: 4.5em !important;
+      box-sizing: border-box !important;
+    }
+  `;
+
   function extractCleanText(el, maxLen, stripPrefixRe) {
     if (!el) return '';
     const blocks = el.querySelectorAll('p, h1, h2, h3, h4, li');
@@ -1883,6 +1925,7 @@
           min-width: 80px !important;
         }
         ${KATEX_SELECTION_CSS}
+        ${KATEX_DISPLAY_TAG_CSS}
       `;
     }
 
@@ -2014,6 +2057,7 @@
       ensureStyleTag(
         NB_STYLE_ID,
         `
+          bdi.math-element.display-math:has(> .katex-display),
           .gem-nb-math-block {
             display: block !important;
             text-align: center !important;
@@ -2025,11 +2069,13 @@
             overflow-x: auto !important;
             overflow-y: hidden !important;
           }
+          bdi.math-element.display-math .katex-display,
           .gem-nb-math-block .katex-display {
             overflow: visible !important;
             padding: 6px 0 !important;
           }
           ${KATEX_SELECTION_CSS}
+          ${KATEX_DISPLAY_TAG_CSS}
         `
       );
     }
