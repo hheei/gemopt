@@ -80,6 +80,180 @@ function installGeminiStreamOptimizer(pageWin) {
       if (full) katexCache.clear();
     });
 
+    const TEXT_CMDS = new Set([
+      '\\text', '\\textbf', '\\textit', '\\textrm', '\\textsf', '\\texttt', '\\mbox', '\\hbox',
+    ]);
+    const ACCENT_WRAPPER_CMDS = new Set([
+      '\\hat', '\\bar', '\\tilde', '\\vec', '\\dot', '\\ddot', '\\overline', '\\underline',
+      '\\widehat', '\\widetilde', '\\mathbf', '\\mathrm', '\\mathit', '\\mathcal', '\\boldsymbol', '\\bm',
+    ]);
+
+    function readBraceOrAtom(s, idx) {
+      if (idx >= s.length) return -1;
+      if (s[idx] === '{') {
+        let braceDepth = 0;
+        for (let i = idx; i < s.length; i++) {
+          if (s[i] === '\\') {
+            i++;
+            continue;
+          }
+          if (s[i] === '{') braceDepth++;
+          else if (s[i] === '}' && --braceDepth === 0) return i + 1;
+        }
+        return -1;
+      }
+      if (s[idx] === '\\') {
+        let j = idx + 1;
+        while (j < s.length && /[a-zA-Z]/.test(s[j])) j++;
+        return j > idx + 1 ? j : Math.min(s.length, idx + 2);
+      }
+      return idx + 1;
+    }
+
+    function repairFailedKatexTex(tex, depth = 0) {
+      if (depth > 24 || typeof tex !== 'string') return tex;
+      let out = '';
+      let i = 0;
+      const n = tex.length;
+
+      function consumeScriptsOnly(baseText, pos) {
+        let cur = baseText;
+        let hasSub = false;
+        let hasSup = false;
+        while (pos < n) {
+          let j = pos;
+          while (j < n && tex[j] === ' ') j++;
+          if (j >= n) break;
+          const c = tex[j];
+          if (c === "'") {
+            let pEnd = j;
+            while (pEnd < n && tex[pEnd] === "'") pEnd++;
+            if (hasSup) cur = '{' + cur + '}';
+            cur += tex.slice(j, pEnd);
+            hasSup = true;
+            pos = pEnd;
+            continue;
+          }
+          if (c === '_' || c === '^') {
+            let k = j + 1;
+            while (k < n && tex[k] === ' ') k++;
+            const argEnd = readBraceOrAtom(tex, k);
+            if (argEnd === -1) break;
+            const argRaw = tex.slice(k, argEnd);
+            const arg =
+              argRaw.startsWith('{') && argRaw.endsWith('}')
+                ? '{' + repairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
+                : argRaw;
+            if (c === '_') {
+              if (hasSub) {
+                cur = '{' + cur + '}';
+                hasSup = false;
+              }
+              cur += '_' + arg;
+              hasSub = true;
+            } else {
+              if (hasSup) {
+                cur = '{' + cur + '}';
+                hasSub = false;
+              }
+              cur += '^' + arg;
+              hasSup = true;
+            }
+            pos = argEnd;
+            continue;
+          }
+          break;
+        }
+        return { text: cur, next: pos };
+      }
+
+      while (i < n) {
+        const ch = tex[i];
+        if (ch === '\\') {
+          const end = readBraceOrAtom(tex, i);
+          const cmd = tex.slice(i, end);
+          if (TEXT_CMDS.has(cmd)) {
+            out += cmd;
+            i = end;
+            while (i < n && tex[i] === ' ') out += tex[i++];
+            if (tex[i] === '{') {
+              const gEnd = readBraceOrAtom(tex, i);
+              if (gEnd !== -1) {
+                out += tex.slice(i, gEnd);
+                i = gEnd;
+              }
+            }
+            continue;
+          }
+          if (ACCENT_WRAPPER_CMDS.has(cmd)) {
+            let k = end;
+            while (k < n && tex[k] === ' ') k++;
+            const argEnd = readBraceOrAtom(tex, k);
+            if (argEnd !== -1) {
+              const argRaw = tex.slice(k, argEnd);
+              const arg =
+                argRaw.startsWith('{') && argRaw.endsWith('}')
+                  ? '{' + repairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
+                  : argRaw;
+              const spacer = argRaw.startsWith('{') ? '' : ' ';
+              const res = consumeScriptsOnly(cmd + spacer + arg, argEnd);
+              out += res.text;
+              i = res.next;
+              continue;
+            }
+          }
+          if (/^\\[a-zA-Z]+$/.test(cmd)) {
+            const res = consumeScriptsOnly(cmd, end);
+            out += res.text;
+            i = res.next;
+            continue;
+          }
+          out += cmd;
+          i = end;
+          continue;
+        }
+        if (/[A-Za-z0-9)\]]/.test(ch)) {
+          const res = consumeScriptsOnly(ch, i + 1);
+          out += res.text;
+          i = res.next;
+          continue;
+        }
+        if (ch === '{') {
+          const gEnd = readBraceOrAtom(tex, i);
+          if (gEnd !== -1) {
+            const inner = repairFailedKatexTex(tex.slice(i + 1, gEnd - 1), depth + 1);
+            const res = consumeScriptsOnly('{' + inner + '}', gEnd);
+            out += res.text;
+            i = res.next;
+            continue;
+          }
+        }
+        out += ch;
+        i++;
+      }
+      return out;
+    }
+
+    function renderWithTolerance(ctx, tex, el, opts) {
+      const ret = origRender.call(ctx, tex, el, opts);
+      if (typeof tex !== 'string' || !el || el.nodeType !== 1 || !el.querySelector || !el.querySelector('.katex-error')) {
+        return ret;
+      }
+      const repaired = repairFailedKatexTex(tex);
+      if (!repaired || repaired === tex) return ret;
+      const probe = pageDoc.createElement(el.tagName || 'span');
+      try {
+        origRender.call(ctx, repaired, probe, opts);
+      } catch {
+        return ret;
+      }
+      if (probe.childNodes.length > 0 && (!probe.querySelector || !probe.querySelector('.katex-error'))) {
+        el.textContent = '';
+        while (probe.firstChild) el.appendChild(probe.firstChild);
+      }
+      return ret;
+    }
+
     function isStandardMacros(macros) {
       if (!macros || typeof macros !== 'object') return true;
       for (const key in macros) {
@@ -98,7 +272,7 @@ function installGeminiStreamOptimizer(pageWin) {
         tex.length > 2048 ||
         (opts && !isStandardMacros(opts.macros))
       ) {
-        return origRender.call(this, tex, el, opts);
+        return renderWithTolerance(this, tex, el, opts);
       }
 
       const key =
@@ -114,13 +288,36 @@ function installGeminiStreamOptimizer(pageWin) {
         return;
       }
 
-      origRender.call(this, tex, el, opts);
+      renderWithTolerance(this, tex, el, opts);
       if (el.childNodes.length > 0 && (!el.querySelector || !el.querySelector('.katex-error'))) {
         const frag = pageDoc.createDocumentFragment();
         for (let n = el.firstChild; n; n = n.nextSibling) {
           frag.appendChild(n.cloneNode(true));
         }
         lruSet(katexCache, key, frag, 600);
+      }
+    }
+
+    function healExistingErrorNodes() {
+      const errs = pageDoc.querySelectorAll('.math-inline[data-math] .katex-error, .math-block[data-math] .katex-error');
+      const seen = new Set();
+      for (let i = 0; i < errs.length; i++) {
+        const host = errs[i].closest('.math-inline[data-math], .math-block[data-math]');
+        if (!host || seen.has(host)) continue;
+        seen.add(host);
+        const tex = host.getAttribute('data-math');
+        if (tex === null) continue;
+        try {
+          cachedRender(tex, host, {
+            displayMode: host.classList.contains('math-block'),
+            output: 'htmlAndMathml',
+            throwOnError: false,
+            errorColor: 'currentColor',
+            macros: GEMINI_KATEX_MACROS,
+          });
+        } catch {
+          // Keep existing output if repair cannot be applied.
+        }
       }
     }
 
@@ -131,6 +328,7 @@ function installGeminiStreamOptimizer(pageWin) {
         if (katexObj.render === cachedRender) katexObj.render = origRender;
         katexCache.clear();
       });
+      healExistingErrorNodes();
       return true;
     } catch {
       return false;
