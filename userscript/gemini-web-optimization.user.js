@@ -1237,7 +1237,7 @@
     }
 
     let tailTick = 0;
-    setInterval(() => {
+    const iv = setInterval(() => {
       if (!activeScroller || !activeScroller.isConnected) {
         syncScroller();
         return;
