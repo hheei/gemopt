@@ -270,7 +270,7 @@
       }
       .bar {
         position: fixed;
-        right: max(14px, calc(8px + env(safe-area-inset-right, 0px)));
+        right: calc(var(--gem-nav-offset, 0px) + max(14px, env(safe-area-inset-right, 0px)));
         top: 50%;
         transform: translateY(-50%);
         display: none;
@@ -311,10 +311,10 @@
       }
       .card {
         position: fixed;
-        right: calc(54px + env(safe-area-inset-right, 0px));
+        right: calc(var(--gem-nav-offset, 0px) + 54px + env(safe-area-inset-right, 0px));
         top: 0;
         width: 340px;
-        max-width: calc(100vw - 80px);
+        max-width: calc(100vw - var(--gem-nav-offset, 0px) - 80px);
         background: var(--card-bg);
         border: 1px solid var(--card-border);
         border-radius: 14px;
@@ -381,7 +381,7 @@
       }
       @media (hover: none) and (pointer: coarse) {
         .bar {
-          right: max(6px, env(safe-area-inset-right, 0px));
+          right: calc(var(--gem-nav-offset, 0px) + max(6px, env(safe-area-inset-right, 0px)));
           max-height: 58dvh;
           padding: 8px 2px;
         }
@@ -405,8 +405,8 @@
           display: flex;
         }
         .card {
-          right: calc(44px + env(safe-area-inset-right, 0px));
-          width: min(288px, calc(100vw - 64px));
+          right: calc(var(--gem-nav-offset, 0px) + 44px + env(safe-area-inset-right, 0px));
+          width: min(288px, calc(100vw - var(--gem-nav-offset, 0px) - 64px));
           padding: 10px 12px;
         }
       }
@@ -477,6 +477,7 @@
     let rows = [];
     let activeIdx = -1;
     let boundScroller = null;
+    let scrollerRo = null;
     let scrollRaf = 0;
     let scrollThrottleTimer = 0;
     let statusTimer = 0;
@@ -495,12 +496,45 @@
       return (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
     }
 
+    function syncNavPosition() {
+      if (!boundScroller || !boundScroller.isConnected) {
+        host.style.removeProperty('--gem-nav-offset');
+        bar.style.top = '';
+        bar.style.maxHeight = '';
+        return;
+      }
+      const sr = boundScroller.getBoundingClientRect();
+      if (sr.width <= 0 || sr.height <= 0) return;
+      const winW = document.documentElement.clientWidth || window.innerWidth || sr.right;
+      const rightInset = Math.max(0, Math.round(winW - sr.right));
+      const sbWidth = Math.max(0, boundScroller.offsetWidth - boundScroller.clientWidth);
+      host.style.setProperty('--gem-nav-offset', `${rightInset + sbWidth}px`);
+      if (sr.height >= 160) {
+        bar.style.top = `${Math.round((sr.top + sr.bottom) / 2)}px`;
+        bar.style.maxHeight = `${Math.min(Math.round(getViewportHeight() * 0.66), Math.max(120, Math.round(sr.height - 28)))}px`;
+      } else {
+        bar.style.top = '';
+        bar.style.maxHeight = '';
+      }
+    }
+
     function positionCardAtY(anchorY, fallbackHeight) {
       const ch = card.offsetHeight || fallbackHeight;
+      let minTop = 16;
+      let maxTop = getViewportHeight() - ch - 16;
+      if (boundScroller && boundScroller.isConnected) {
+        const sr = boundScroller.getBoundingClientRect();
+        if (sr.height >= ch + 24) {
+          minTop = Math.max(minTop, Math.round(sr.top + 12));
+          maxTop = Math.min(maxTop, Math.round(sr.bottom - ch - 12));
+        }
+      }
       const rawTop = anchorY - ch / 2;
-      const clampedTop = Math.max(16, Math.min(getViewportHeight() - ch - 16, rawTop));
+      const clampedTop = Math.max(minTop, Math.min(Math.max(minTop, maxTop), rawTop));
       card.style.top = `${Math.round(clampedTop)}px`;
     }
+
+    window.addEventListener('resize', syncNavPosition, { passive: true });
 
     function resetHoverVisuals() {
       for (const r of rows) {
@@ -693,8 +727,18 @@
       update(scroller, turns) {
         if (boundScroller !== scroller) {
           if (boundScroller) boundScroller.removeEventListener('scroll', onScrollerScroll);
+          if (scrollerRo) {
+            scrollerRo.disconnect();
+            scrollerRo = null;
+          }
           boundScroller = scroller;
-          if (boundScroller) boundScroller.addEventListener('scroll', onScrollerScroll, { passive: true });
+          if (boundScroller) {
+            boundScroller.addEventListener('scroll', onScrollerScroll, { passive: true });
+            if (typeof ResizeObserver === 'function') {
+              scrollerRo = new ResizeObserver(syncNavPosition);
+              scrollerRo.observe(boundScroller);
+            }
+          }
         }
         currentTurns = turns || [];
         if (currentTurns.length < 2) {
@@ -703,6 +747,7 @@
           return;
         }
         syncTheme();
+        syncNavPosition();
         bar.style.display = 'flex';
         if (rows.length !== currentTurns.length) {
           const frag = document.createDocumentFragment();
@@ -722,6 +767,11 @@
         updateActiveFromScroll();
       },
       destroy() {
+        window.removeEventListener('resize', syncNavPosition);
+        if (scrollerRo) {
+          scrollerRo.disconnect();
+          scrollerRo = null;
+        }
         if (boundScroller) boundScroller.removeEventListener('scroll', onScrollerScroll);
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
         if (scrollThrottleTimer) clearTimeout(scrollThrottleTimer);
