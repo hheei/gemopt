@@ -17,11 +17,13 @@
 
 > 點擊工具列擴充功能圖示可隨時切換開關，圖示徽章會顯示目前已折疊的對話輪數。
 
-### 方式二：油猴腳本（Violentmonkey / Tampermonkey）
+### 方式二：油猴腳本（桌面 & iOS Safari Userscripts）
 
-1. 確認瀏覽器已安裝 Violentmonkey 或 Tampermonkey
-2. 點開 [`userscript/gemini-web-optimization.user.js`](./userscript/gemini-web-optimization.user.js) 並點右上角 **Raw**
+1. 確認已安裝 **Violentmonkey / Tampermonkey**（桌面），或 iOS Safari 的 **Userscripts** 等腳本管理器
+2. 點開 [`userscript/gemini-web-optimization.user.js`](./userscript/gemini-web-optimization.user.js) 並點右上角 **Raw**（或於 iOS Userscripts 目錄儲存該檔案）
 3. 在彈出的腳本管理器頁面點選 **安裝** 即可
+
+> 手機端觸控裝置支援於右側導覽條**按住上下滑動預覽跳轉**，並於導覽條頂端提供頁內折疊開關。
 
 ---
 

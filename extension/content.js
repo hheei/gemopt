@@ -90,6 +90,10 @@
           contain: strict !important;
           content-visibility: hidden !important;
           overflow: hidden !important;
+          visibility: hidden !important;
+        }
+        .${BLOCK_FOLD_CLASS} > * {
+          display: none !important;
         }
         .${LI_FOLD_CLASS} {
           box-sizing: border-box !important;
@@ -195,7 +199,7 @@
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
 
-  function createTurnNavBar({ getTurnPreview, onSelectTurn }) {
+  function createTurnNavBar({ getTurnPreview, onSelectTurn, onToggle }) {
     if (!CONFIG.showNavBar) return null;
     const existing = document.getElementById('__gem-nav-host');
     if (existing) existing.remove();
@@ -228,18 +232,20 @@
       }
       .bar {
         position: fixed;
-        right: 14px;
+        right: max(14px, calc(8px + env(safe-area-inset-right, 0px)));
         top: 50%;
         transform: translateY(-50%);
         display: none;
         flex-direction: column;
         align-items: flex-end;
         max-height: 72vh;
+        max-height: 66dvh;
         overflow-y: auto;
         scrollbar-width: none;
         padding: 10px 4px;
         pointer-events: auto;
         user-select: none;
+        -webkit-user-select: none;
       }
       .bar::-webkit-scrollbar { display: none; }
       .row {
@@ -267,7 +273,7 @@
       }
       .card {
         position: fixed;
-        right: 54px;
+        right: calc(54px + env(safe-area-inset-right, 0px));
         top: 0;
         width: 340px;
         max-width: calc(100vw - 80px);
@@ -277,6 +283,7 @@
         box-shadow: var(--card-shadow);
         padding: 12px 15px;
         backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         pointer-events: none;
         opacity: 0;
         transition: opacity 90ms ease-out;
@@ -284,7 +291,7 @@
         box-sizing: border-box;
       }
       .card.visible { opacity: 1; }
-      .load-btn {
+      .nav-btn {
         width: 18px;
         height: 18px;
         margin: 0 -5px 4px 0;
@@ -299,9 +306,11 @@
         opacity: 0.78;
         transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
         padding: 0;
+        -webkit-tap-highlight-color: transparent;
       }
-      .load-btn svg { width: 13px; height: 13px; display: block; }
-      .load-btn:hover { opacity: 1; color: var(--tick-active); background: rgba(128, 128, 128, 0.14); }
+      .nav-btn svg { width: 13px; height: 13px; display: block; }
+      .nav-btn:hover { opacity: 1; color: var(--tick-active); background: rgba(128, 128, 128, 0.14); }
+      .nav-btn.off { opacity: 0.42; }
       .load-btn.loading { opacity: 1; color: var(--tick-active); }
       .load-btn.loading svg { animation: gemSpin 0.85s linear infinite; }
       @keyframes gemSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
@@ -332,10 +341,41 @@
         overflow: hidden;
         word-break: break-word;
       }
+      @media (hover: none) and (pointer: coarse) {
+        .bar {
+          right: max(6px, env(safe-area-inset-right, 0px));
+          max-height: 58dvh;
+          padding: 8px 2px;
+        }
+        .ticks {
+          touch-action: none;
+        }
+        .row {
+          width: 36px;
+          height: 12px;
+        }
+        .nav-btn {
+          width: 26px;
+          height: 26px;
+          margin: 0 -2px 6px 0;
+        }
+        .nav-btn svg {
+          width: 15px;
+          height: 15px;
+        }
+        .toggle-btn {
+          display: flex;
+        }
+        .card {
+          right: calc(44px + env(safe-area-inset-right, 0px));
+          width: min(288px, calc(100vw - 64px));
+          padding: 10px 12px;
+        }
+      }
     `;
 
     const svgNS = 'http://www.w3.org/2000/svg';
-    const buildLoadIcon = (loading) => {
+    const buildSvg = (paths) => {
       const svg = document.createElementNS(svgNS, 'svg');
       svg.setAttribute('viewBox', '0 0 16 16');
       svg.setAttribute('fill', 'none');
@@ -343,35 +383,43 @@
       svg.setAttribute('stroke-width', '1.65');
       svg.setAttribute('stroke-linecap', 'round');
       svg.setAttribute('stroke-linejoin', 'round');
-      if (loading) {
-        const track = document.createElementNS(svgNS, 'circle');
-        track.setAttribute('cx', '8');
-        track.setAttribute('cy', '8');
-        track.setAttribute('r', '5');
-        track.setAttribute('opacity', '0.24');
-        const arc = document.createElementNS(svgNS, 'path');
-        arc.setAttribute('d', 'M8 3a5 5 0 0 1 5 5');
-        svg.append(track, arc);
-      } else {
-        const barTop = document.createElementNS(svgNS, 'path');
-        barTop.setAttribute('d', 'M3.75 3.25h8.5');
-        const stem = document.createElementNS(svgNS, 'path');
-        stem.setAttribute('d', 'M8 6.25v6.5');
-        const head = document.createElementNS(svgNS, 'path');
-        head.setAttribute('d', 'M4.75 9.25L8 6l3.25 3.25');
-        svg.append(barTop, stem, head);
+      for (const spec of paths) {
+        const el = document.createElementNS(svgNS, spec.tag || 'path');
+        for (const [k, v] of Object.entries(spec)) {
+          if (k !== 'tag') el.setAttribute(k, v);
+        }
+        svg.appendChild(el);
       }
       return svg;
     };
 
+    const buildLoadIcon = (loading) =>
+      loading
+        ? buildSvg([
+            { tag: 'circle', cx: '8', cy: '8', r: '5', opacity: '0.24' },
+            { d: 'M8 3a5 5 0 0 1 5 5' },
+          ])
+        : buildSvg([{ d: 'M3.75 3.25h8.5' }, { d: 'M8 6.25v6.5' }, { d: 'M4.75 9.25L8 6l3.25 3.25' }]);
+
+    const buildToggleIcon = (active) =>
+      active
+        ? buildSvg([{ d: 'M3.5 4.5h9' }, { d: 'M5.5 8h5' }, { d: 'M3.5 11.5h9' }])
+        : buildSvg([{ d: 'M3.5 4.5h9' }, { d: 'M3.5 8h9' }, { d: 'M3.5 11.5h9' }]);
+
     const bar = document.createElement('div');
     bar.className = 'bar';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'nav-btn toggle-btn';
+    toggleBtn.setAttribute('aria-label', '切換自動折疊');
+    toggleBtn.appendChild(buildToggleIcon(true));
     const loadBtn = document.createElement('button');
     loadBtn.type = 'button';
-    loadBtn.className = 'load-btn';
+    loadBtn.className = 'nav-btn load-btn';
     loadBtn.appendChild(buildLoadIcon(false));
     const ticksBox = document.createElement('div');
     ticksBox.className = 'ticks';
+    if (onToggle) bar.appendChild(toggleBtn);
     bar.appendChild(loadBtn);
     bar.appendChild(ticksBox);
     const card = document.createElement('div');
@@ -393,13 +441,68 @@
     let boundScroller = null;
     let scrollRaf = 0;
     let scrollThrottleTimer = 0;
+    let statusTimer = 0;
     let lastScrollSyncAt = 0;
+    let touchScrubIdx = -1;
+    let lastTouchJumpAt = 0;
     let isLoading = false;
     let onLoadAllHandler = null;
     const previewCache = new WeakMap();
 
     function syncTheme() {
       host.classList.toggle('dark', isDarkTheme());
+    }
+
+    function getViewportHeight() {
+      return (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
+    }
+
+    function positionCardAtY(anchorY, fallbackHeight) {
+      const ch = card.offsetHeight || fallbackHeight;
+      const rawTop = anchorY - ch / 2;
+      const clampedTop = Math.max(16, Math.min(getViewportHeight() - ch - 16, rawTop));
+      card.style.top = `${Math.round(clampedTop)}px`;
+    }
+
+    function resetHoverVisuals() {
+      for (const r of rows) {
+        const tick = r.firstElementChild;
+        tick.style.width = '';
+        tick.style.opacity = '';
+      }
+      card.classList.remove('visible');
+    }
+
+    function previewAtY(pointerY) {
+      if (rows.length === 0) return -1;
+      syncTheme();
+      let nearestIdx = -1;
+      let nearestDist = Infinity;
+
+      for (let i = 0; i < rows.length; i++) {
+        const rr = rows[i].getBoundingClientRect();
+        const cy = rr.top + rr.height / 2;
+        const dist = Math.abs(cy - pointerY);
+        const t = Math.max(0, 1 - dist / 44);
+        const tick = rows[i].firstElementChild;
+        tick.style.width = `${Math.round(8 + 18 * t * t)}px`;
+        tick.style.opacity = (0.45 + 0.55 * t).toFixed(2);
+        if (dist < nearestDist) {
+          nearestDist = dist;
+          nearestIdx = i;
+        }
+      }
+
+      if (nearestIdx >= 0 && currentTurns[nearestIdx]) {
+        const rr = rows[nearestIdx].getBoundingClientRect();
+        const info = getCachedPreview(currentTurns[nearestIdx], nearestIdx === currentTurns.length - 1);
+        cardTitle.textContent = info.title || `第 ${nearestIdx + 1} 輪對話`;
+        cardSnippet.textContent = info.snippet || '';
+        cardSnippet.style.display = info.snippet ? '' : 'none';
+        card.classList.add('visible');
+        positionCardAtY(rr.top + rr.height / 2, 96);
+      }
+      return nearestIdx;
     }
 
     function getCachedPreview(turn, isLast) {
@@ -452,6 +555,21 @@
       }
     }
 
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!onToggle) return;
+      const next = onToggle();
+      syncTheme();
+      clearTimeout(statusTimer);
+      cardTitle.textContent = next ? '已開啟自動折疊' : '已展開全部對話';
+      cardSnippet.textContent = next ? '離開螢幕的對話與公式將自動釋放記憶體' : '點擊按鈕可隨時重新開啟折疊';
+      cardSnippet.style.display = '';
+      card.classList.add('visible');
+      const br = toggleBtn.getBoundingClientRect();
+      positionCardAtY(br.top + br.height / 2, 72);
+      statusTimer = setTimeout(() => card.classList.remove('visible'), 1600);
+    });
+
     loadBtn.addEventListener('mouseenter', () => {
       const br = loadBtn.getBoundingClientRect();
       cardTitle.textContent = isLoading ? '正在背景載入更早對話…（點此停止）' : '一鍵載入全部歷史對話';
@@ -460,8 +578,7 @@
         : '自動向上拉取所有較早波次並即時折疊，方便在右側一次跳轉';
       cardSnippet.style.display = '';
       card.classList.add('visible');
-      const ch = card.offsetHeight || 72;
-      card.style.top = `${Math.max(16, Math.round(br.top + br.height / 2 - ch / 2))}px`;
+      positionCardAtY(br.top + br.height / 2, 72);
     });
 
     loadBtn.addEventListener('click', (e) => {
@@ -470,50 +587,48 @@
     });
 
     ticksBox.addEventListener('mousemove', (e) => {
-      if (rows.length === 0) return;
-      syncTheme();
-      const pointerY = e.clientY;
-      let nearestIdx = -1;
-      let nearestDist = Infinity;
-
-      for (let i = 0; i < rows.length; i++) {
-        const rr = rows[i].getBoundingClientRect();
-        const cy = rr.top + rr.height / 2;
-        const dist = Math.abs(cy - pointerY);
-        const t = Math.max(0, 1 - dist / 44);
-        const tick = rows[i].firstElementChild;
-        tick.style.width = `${Math.round(8 + 18 * t * t)}px`;
-        tick.style.opacity = (0.45 + 0.55 * t).toFixed(2);
-        if (dist < nearestDist) {
-          nearestDist = dist;
-          nearestIdx = i;
-        }
-      }
-
-      if (nearestIdx >= 0 && currentTurns[nearestIdx]) {
-        const rr = rows[nearestIdx].getBoundingClientRect();
-        const info = getCachedPreview(currentTurns[nearestIdx], nearestIdx === currentTurns.length - 1);
-        cardTitle.textContent = info.title || `第 ${nearestIdx + 1} 輪對話`;
-        cardSnippet.textContent = info.snippet || '';
-        cardSnippet.style.display = info.snippet ? '' : 'none';
-        card.classList.add('visible');
-        const ch = card.offsetHeight || 96;
-        const rawTop = rr.top + rr.height / 2 - ch / 2;
-        const clampedTop = Math.max(16, Math.min(window.innerHeight - ch - 16, rawTop));
-        card.style.top = `${Math.round(clampedTop)}px`;
-      }
+      previewAtY(e.clientY);
     });
 
-    bar.addEventListener('mouseleave', () => {
-      for (const r of rows) {
-        const tick = r.firstElementChild;
-        tick.style.width = '';
-        tick.style.opacity = '';
-      }
-      card.classList.remove('visible');
+    ticksBox.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length !== 1 || rows.length === 0) return;
+        touchScrubIdx = previewAtY(e.touches[0].clientY);
+      },
+      { passive: true }
+    );
+
+    ticksBox.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.touches.length !== 1 || rows.length === 0) return;
+        e.preventDefault();
+        touchScrubIdx = previewAtY(e.touches[0].clientY);
+      },
+      { passive: false }
+    );
+
+    ticksBox.addEventListener('touchend', () => {
+      const idx = touchScrubIdx;
+      touchScrubIdx = -1;
+      resetHoverVisuals();
+      const turn = idx >= 0 ? currentTurns[idx] : null;
+      if (!turn) return;
+      lastTouchJumpAt = performance.now();
+      setActiveIndex(idx);
+      onSelectTurn(turn, idx);
     });
+
+    ticksBox.addEventListener('touchcancel', () => {
+      touchScrubIdx = -1;
+      resetHoverVisuals();
+    });
+
+    bar.addEventListener('mouseleave', resetHoverVisuals);
 
     ticksBox.addEventListener('click', (e) => {
+      if (performance.now() - lastTouchJumpAt < 500) return;
       const row = e.target instanceof Element ? e.target.closest('.row') : null;
       if (!row) return;
       const idx = Number(row.dataset.idx);
@@ -524,6 +639,10 @@
     });
 
     return {
+      setEnabled(active) {
+        toggleBtn.classList.toggle('off', !active);
+        toggleBtn.replaceChildren(buildToggleIcon(!!active));
+      },
       setLoadAll(fn) {
         onLoadAllHandler = fn;
         loadBtn.style.display = fn ? 'flex' : 'none';
@@ -568,6 +687,7 @@
         if (boundScroller) boundScroller.removeEventListener('scroll', onScrollerScroll);
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
         if (scrollThrottleTimer) clearTimeout(scrollThrottleTimer);
+        clearTimeout(statusTimer);
         host.remove();
       },
     };
@@ -784,6 +904,7 @@
 
     const navBar = createTurnNavBar({
       getTurnPreview,
+      onToggle: () => toggleVirtualizer(),
       onSelectTurn(turn, idx) {
         if (!activeScroller) return;
         const turns = getTurns(activeScroller);
@@ -916,10 +1037,16 @@
       }
     }
 
+    function isKeyboardEditing() {
+      const ae = document.activeElement;
+      return Boolean(ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable));
+    }
+
     function syncWindowImmediate(scroller) {
       if (!enabled || !scroller) return;
       const sr = scroller.getBoundingClientRect();
       if (sr.height <= 0) return;
+      const skipNewFold = isKeyboardEditing();
       const margin = parseInt(preloadMargin, 10) || 1500;
       const winTop = sr.top - margin;
       const winBottom = sr.bottom + margin;
@@ -934,7 +1061,7 @@
       });
       for (const item of plan) {
         if (item.fold) {
-          foldTurn(item.el, item.h);
+          if (!skipNewFold) foldTurn(item.el, item.h);
         } else {
           unfoldTurn(item.el);
         }
@@ -1039,13 +1166,14 @@
       io = new IntersectionObserver(
         (entries) => {
           if (!enabled || !activeScroller) return;
+          const skipNewFold = isKeyboardEditing();
           const turns = getTurns(activeScroller);
           const tailSet = new Set(turns.slice(Math.max(0, turns.length - keepTailTurns)));
           for (const entry of entries) {
             const el = entry.target;
             if (entry.isIntersecting || tailSet.has(el)) {
               unfoldTurn(el);
-            } else {
+            } else if (!skipNewFold) {
               foldTurn(el, entry.boundingClientRect.height);
             }
           }
@@ -1130,6 +1258,7 @@
         stopObservers(true);
       }
       lastFoldedCount = -1;
+      if (navBar) navBar.setEnabled(enabled);
       scheduleBadgeUpdate();
       return enabled;
     }
@@ -1143,8 +1272,19 @@
       }
     }
 
+    function onViewportOrFocusChange() {
+      if (enabled && activeScroller) {
+        syncWindowImmediate(activeScroller);
+        if (navBar) navBar.update(activeScroller, getTurns(activeScroller));
+      }
+    }
+
     window.addEventListener('popstate', scheduleSync);
     window.addEventListener('beforeprint', handleBeforePrint);
+    document.addEventListener('focusout', onViewportOrFocusChange, true);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', onViewportOrFocusChange);
+    }
 
     let onRuntimeMessage = null;
     if (HAS_CHROME_EXT) {
@@ -1168,6 +1308,10 @@
       clearTimeout(badgeTimer);
       window.removeEventListener('popstate', scheduleSync);
       window.removeEventListener('beforeprint', handleBeforePrint);
+      document.removeEventListener('focusout', onViewportOrFocusChange, true);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', onViewportOrFocusChange);
+      }
       if (onRuntimeMessage && HAS_CHROME_EXT && chrome.runtime.onMessage.removeListener) {
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);
       }
@@ -1241,6 +1385,8 @@
           max-width: 100% !important;
           overflow-x: auto !important;
           overflow-y: hidden !important;
+          -webkit-overflow-scrolling: touch !important;
+          touch-action: pan-x pan-y !important;
           padding: 6px 0 !important;
         }
         div.math-block > span.katex-display {
@@ -1265,6 +1411,25 @@
         div.markdown.markdown-main-panel td {
           max-width: none !important;
           min-width: 80px !important;
+        }
+        @media (max-width: 768px) {
+          user-query,
+          div.response-container-header,
+          div.response-footer,
+          div.response-container-footer,
+          model-response-disclaimers,
+          thinking-overlay,
+          div.model-response-label-announcer,
+          div.markdown.markdown-main-panel > * {
+            max-width: 100% !important;
+          }
+          span.user-query-bubble-with-background {
+            max-width: min(92%, 600px) !important;
+          }
+          div.markdown.markdown-main-panel th,
+          div.markdown.markdown-main-panel td {
+            min-width: auto !important;
+          }
         }
         ${KATEX_SELECTION_CSS}
         ${KATEX_DISPLAY_TAG_CSS}
@@ -1356,7 +1521,7 @@
     }
 
     const virtualizer = createTurnVirtualizer({
-      scrollerSelector: '#chat-history > infinite-scroller.chat-history',
+      scrollerSelector: '#chat-history > infinite-scroller.chat-history, infinite-scroller.chat-history',
       turnSelector: 'div.conversation-container',
       keepTailTurns: CONFIG.keepTailTurns,
       preloadMargin: CONFIG.preloadMargin,
@@ -1410,6 +1575,8 @@
             max-width: 100% !important;
             overflow-x: auto !important;
             overflow-y: hidden !important;
+            -webkit-overflow-scrolling: touch !important;
+            touch-action: pan-x pan-y !important;
           }
           bdi.math-element.display-math .katex-display,
           .gem-nb-math-block .katex-display {

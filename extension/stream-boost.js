@@ -11,6 +11,10 @@ function installGeminiStreamOptimizer(pageWin) {
   const pageDoc = pageWin.document || document;
   const pageLoc = pageWin.location || location;
   const perf = pageWin.performance || performance;
+  const isMobile =
+    /iPhone|iPad|iPod|Android|Mobile/i.test((pageWin.navigator && pageWin.navigator.userAgent) || '') ||
+    (typeof pageWin.matchMedia === 'function' && pageWin.matchMedia('(hover: none) and (pointer: coarse)').matches);
+  const KATEX_CACHE_LIMIT = isMobile ? 250 : 600;
   const VOID_TAGS = new Set([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
     'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
@@ -294,7 +298,7 @@ function installGeminiStreamOptimizer(pageWin) {
         for (let n = el.firstChild; n; n = n.nextSibling) {
           frag.appendChild(n.cloneNode(true));
         }
-        lruSet(katexCache, key, frag, 600);
+        lruSet(katexCache, key, frag, KATEX_CACHE_LIMIT);
       }
     }
 
@@ -498,8 +502,8 @@ function installGeminiStreamOptimizer(pageWin) {
   }
 
   function createIncrementalHtmlTransform({ invokeRaw, canSkipBlock }) {
-    const MAX_BLOCK_ENTRIES = 400;
-    const MAX_BLOCK_CHARS = 1500000;
+    const MAX_BLOCK_ENTRIES = isMobile ? 180 : 400;
+    const MAX_BLOCK_CHARS = isMobile ? 600000 : 1500000;
     const exactCache = new Map();
     const blockCache = new Map();
     const prefixSlots = [];
@@ -804,9 +808,10 @@ function installGeminiStreamOptimizer(pageWin) {
     retryTimer = pageWin.setInterval(() => {
       if (stopped) return;
       attempts++;
-      if (!katexDone) katexDone = installKatexCache();
+      const needsKatex = !katexDone || (pageWin.katex && pageWin.katex.render && !pageWin.katex.render.__gemPatched);
+      if (needsKatex) katexDone = installKatexCache();
       if (!closureDone) closureDone = installClosureHooks();
-      if ((katexDone && closureDone) || attempts >= 40) {
+      if ((katexDone && closureDone && attempts >= 4) || attempts >= 40) {
         pageWin.clearInterval(retryTimer);
         retryTimer = null;
       }

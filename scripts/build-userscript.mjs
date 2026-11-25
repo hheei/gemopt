@@ -26,6 +26,8 @@ function buildUserscriptHeader(manifest) {
     `// @description  ${manifest.description}`,
     '// @match        https://gemini.google.com/*',
     '// @match        https://notebook.google.com/*',
+    '// @inject-into  page',
+    '// @run-at       document-idle',
     `// @require      https://cdn.jsdelivr.net/npm/katex@${KATEX_VERSION}/dist/katex.min.js`,
     '// @grant        GM_registerMenuCommand',
     '// @grant        unsafeWindow',
