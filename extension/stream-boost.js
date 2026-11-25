@@ -238,9 +238,31 @@ function installGeminiStreamOptimizer(pageWin) {
       return out;
     }
 
+    function markTaggedInElement(root) {
+      if (!root || typeof root.getElementsByClassName !== 'function') return;
+      const tags = root.getElementsByClassName('tag');
+      for (let i = 0; i < tags.length; i++) {
+        const htmlEl = tags[i].parentElement;
+        if (!htmlEl || !htmlEl.classList.contains('katex-html')) continue;
+        const kd = htmlEl.parentElement && htmlEl.parentElement.parentElement;
+        if (!kd || !kd.classList.contains('katex-display')) continue;
+        if (!kd.classList.contains('__gem-katex-tag')) {
+          kd.classList.add('__gem-katex-tag');
+          for (let c = htmlEl.firstElementChild; c; c = c.nextElementSibling) {
+            if (c.classList.contains('mspace') && c.classList.contains('newline')) {
+              kd.classList.add('__gem-katex-newline');
+              break;
+            }
+          }
+        }
+      }
+    }
+
     function renderWithTolerance(ctx, tex, el, opts) {
       const ret = origRender.call(ctx, tex, el, opts);
-      if (typeof tex !== 'string' || !el || el.nodeType !== 1 || !el.querySelector || !el.querySelector('.katex-error')) {
+      if (typeof tex !== 'string' || !el || el.nodeType !== 1) return ret;
+      if (!el.querySelector || !el.querySelector('.katex-error')) {
+        markTaggedInElement(el);
         return ret;
       }
       const repaired = repairFailedKatexTex(tex);
@@ -254,6 +276,7 @@ function installGeminiStreamOptimizer(pageWin) {
       if (probe.childNodes.length > 0 && (!probe.querySelector || !probe.querySelector('.katex-error'))) {
         el.textContent = '';
         while (probe.firstChild) el.appendChild(probe.firstChild);
+        markTaggedInElement(el);
       }
       return ret;
     }
@@ -281,6 +304,8 @@ function installGeminiStreamOptimizer(pageWin) {
 
       const key =
         `${opts && opts.displayMode ? 1 : 0}|` +
+        `${opts && opts.leqno ? 1 : 0}|` +
+        `${opts && opts.fleqn ? 1 : 0}|` +
         `${(opts && opts.output) || 'htmlAndMathml'}|` +
         `${(opts && opts.errorColor) || ''}|` +
         `${opts && opts.throwOnError ? 1 : 0}\0${tex}`;
@@ -332,6 +357,7 @@ function installGeminiStreamOptimizer(pageWin) {
         if (katexObj.render === cachedRender) katexObj.render = origRender;
         katexCache.clear();
       });
+      markTaggedInElement(pageDoc);
       healExistingErrorNodes();
       return true;
     } catch {
