@@ -2643,7 +2643,13 @@
           const s = Math.max(0, openIdx + 2 - p.start);
           const e = Math.min(p.text.length, closeIdx - p.start);
           const slice = p.text.slice(s, e);
-          rawTex += p.kind === 'italic' && slice.trim() !== '' ? `_${slice}_` : slice;
+          if (p.kind === 'italic' && slice.trim() !== '') {
+            const prefix = openIdx + 2 <= p.start ? '_' : '';
+            const suffix = closeIdx >= p.end ? '_' : '';
+            rawTex += `${prefix}${slice}${suffix}`;
+          } else {
+            rawTex += slice;
+          }
         }
       }
       if (firstIdx === -1 || lastIdx === -1) return false;
@@ -2660,6 +2666,9 @@
       if (isDisplay) inner.dataset.mathBlock = 'true';
       bdi.appendChild(inner);
       katexLib.render(tex, inner, { displayMode: isDisplay, throwOnError: false, output: 'html' });
+      if (!inner.childNodes.length || (inner.querySelector && inner.querySelector('.katex-error'))) {
+        return false;
+      }
       markTaggedKatex(inner);
 
       const first = pieces[firstIdx];
@@ -2677,7 +2686,7 @@
         }
         parent.insertBefore(bdi, first.node.nextSibling);
         if (afterText) {
-          const tail = document.createElement('span');
+          const tail = document.createElement(first.kind === 'italic' ? 'i' : 'span');
           tail.dataset.gemKatexTail = '1';
           tail.textContent = afterText;
           parent.insertBefore(tail, bdi.nextSibling);
@@ -2774,17 +2783,21 @@
           continue;
         }
 
+        const inner = document.createElement('span');
+        inner.dataset.math = tex;
+        if (displayMode) inner.dataset.mathBlock = 'true';
+        katexLib.render(tex, inner, { displayMode, throwOnError: false, output: 'html' });
+        if (!inner.childNodes.length || (inner.querySelector && inner.querySelector('.katex-error'))) {
+          bdi.dataset.gemChecked = '1';
+          continue;
+        }
         ensureNbStyle();
         for (const child of Array.from(bdi.childNodes)) {
           hideNode(child);
         }
         if (displayMode) bdi.classList.add('gem-nb-math-block');
         bdi.dataset.gemKatex = '1';
-        const inner = document.createElement('span');
-        inner.dataset.math = tex;
-        if (displayMode) inner.dataset.mathBlock = 'true';
         bdi.appendChild(inner);
-        katexLib.render(tex, inner, { displayMode, throwOnError: false, output: 'html' });
         markTaggedKatex(inner);
       }
     }
