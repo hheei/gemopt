@@ -1704,6 +1704,7 @@
       if (node.nodeType === 3) return node.nodeValue.length > 0;
       if (node.nodeType !== 1) return false;
       if (node.dataset.gemConsumed === '1' || node.dataset.gemKatex === '1') return false;
+      if (node.classList && node.classList.contains('code')) return false;
       const tag = node.tagName;
       if (tag !== 'SPAN' && tag !== 'I' && tag !== 'EM') return false;
       if (node.querySelector('bdi.math-element, .katex, code, pre, button')) return false;
@@ -1721,9 +1722,22 @@
         pieces.push({ node, text, kind, start, end: flat.length });
       }
 
-      const openIdx = flat.indexOf('\\[');
+      const openDisp = flat.indexOf('\\[');
+      const openInl = flat.indexOf('\\(');
+      let openIdx = -1;
+      let closeToken = '';
+      let isDisplay = true;
+      if (openDisp !== -1 && (openInl === -1 || openDisp <= openInl)) {
+        openIdx = openDisp;
+        closeToken = '\\]';
+        isDisplay = true;
+      } else if (openInl !== -1) {
+        openIdx = openInl;
+        closeToken = '\\)';
+        isDisplay = false;
+      }
       if (openIdx === -1) return false;
-      const closeIdx = flat.indexOf('\\]', openIdx + 2);
+      const closeIdx = flat.indexOf(closeToken, openIdx + 2);
       if (closeIdx === -1) return false;
 
       let rawTex = '';
@@ -1750,12 +1764,14 @@
 
       const bdi = document.createElement('bdi');
       bdi.dir = 'ltr';
-      bdi.className = 'math-element display-math gem-nb-math-block';
+      bdi.className = isDisplay ? 'math-element display-math gem-nb-math-block' : 'math-element';
       bdi.dataset.gemKatex = '1';
       const inner = document.createElement('span');
       inner.dataset.math = tex;
+      if (isDisplay) inner.dataset.mathBlock = 'true';
       bdi.appendChild(inner);
-      katexLib.render(tex, inner, { displayMode: true, throwOnError: false, output: 'html' });
+      katexLib.render(tex, inner, { displayMode: isDisplay, throwOnError: false, output: 'html' });
+      markTaggedKatex(inner);
 
       const first = pieces[firstIdx];
       const last = pieces[lastIdx];
@@ -1798,10 +1814,11 @@
 
     function processParagraph(para) {
       if (!para) return;
-      const childCount = String(para.childNodes.length);
-      if (para.dataset.gemMathDone === childCount) return;
-      if (!para.textContent.includes('\\[')) {
-        para.dataset.gemMathDone = childCount;
+      const text = para.textContent;
+      const sig = `${para.childNodes.length}:${text.length}`;
+      if (para.dataset.gemMathDone === sig) return;
+      if (!text.includes('\\[') && !text.includes('\\(')) {
+        para.dataset.gemMathDone = sig;
         return;
       }
       ensureNbStyle();
@@ -1829,7 +1846,7 @@
           changed = true;
         }
       }
-      para.dataset.gemMathDone = String(para.childNodes.length);
+      para.dataset.gemMathDone = `${para.childNodes.length}:${para.textContent.length}`;
     }
 
     function renderFailedBdiElements(root) {
@@ -1851,6 +1868,9 @@
           innerTex = raw.slice(2, -2);
         } else if (raw.startsWith('\\[') && raw.endsWith('\\]') && raw.length > 4) {
           displayMode = true;
+          innerTex = raw.slice(2, -2);
+        } else if (raw.startsWith('\\(') && raw.endsWith('\\)') && raw.length > 4) {
+          displayMode = false;
           innerTex = raw.slice(2, -2);
         } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length > 2) {
           displayMode = false;
@@ -1884,7 +1904,7 @@
       if (!CONFIG.renderNotebookMath || !katexLib || !root) return;
       if (root !== document && root.nodeType === 1 && root.classList?.contains(FOLD_CLASS)) return;
       renderFailedBdiElements(root);
-      const paras = root.querySelectorAll('div.paragraph, li.paragraph');
+      const paras = root.querySelectorAll('div.paragraph, li.paragraph, blockquote.paragraph, p.paragraph');
       for (const para of paras) {
         if (para.closest(`.${FOLD_CLASS}, .${BLOCK_FOLD_CLASS}, .${LI_FOLD_CLASS}`)) continue;
         processParagraph(para);
@@ -1909,10 +1929,11 @@
         if (records) {
           let hasExternal = false;
           for (const r of records) {
-            if (!(r.target instanceof Element)) continue;
-            if (r.target.closest('[data-gem-katex="1"]')) continue;
+            const targetEl = r.target && r.target.nodeType === 3 ? r.target.parentElement : r.target;
+            if (!(targetEl instanceof Element)) continue;
+            if (targetEl.closest('[data-gem-katex="1"]')) continue;
             hasExternal = true;
-            const pair = r.target.closest('div.chat-message-pair');
+            const pair = targetEl.closest('div.chat-message-pair');
             pendingRoots.add(pair || document);
           }
           if (!hasExternal) return;
@@ -1935,7 +1956,7 @@
       }
 
       const mo = new MutationObserver(scheduleScan);
-      mo.observe(document.documentElement, { childList: true, subtree: true });
+      mo.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
       cleanups.push(() => {
         clearTimeout(scanTimer);
         pendingRoots.clear();
