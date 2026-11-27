@@ -24,11 +24,16 @@
     {
       "matches": ["https://gemini.google.com/*"],
       "js": ["stream-boost.js"],
-      "run_at": "document_idle",
+      "run_at": "document_start",
       "world": "MAIN"
     },
     {
-      "matches": ["https://gemini.google.com/*", "https://notebook.google.com/*"],
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_end"
+    },
+    {
+      "matches": ["https://notebook.google.com/*"],
       "js": ["vendor/katex.min.js", "content.js"],
       "run_at": "document_idle"
     }

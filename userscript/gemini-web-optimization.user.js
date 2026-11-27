@@ -2456,7 +2456,7 @@
         const needsKatex = !katexDone || (pageWin.katex && pageWin.katex.render && !pageWin.katex.render.__gemPatched);
         if (needsKatex) katexDone = installKatexCache();
         if (!closureDone) closureDone = installClosureHooks();
-        if ((katexDone && closureDone) || attempts >= 40) {
+        if ((katexDone && closureDone) || attempts >= 120) {
           pageWin.clearInterval(retryTimer);
           retryTimer = null;
         }
