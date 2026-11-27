@@ -314,7 +314,7 @@
         right: calc(var(--gem-nav-offset, 0px) + 54px + env(safe-area-inset-right, 0px));
         top: 0;
         width: 340px;
-        max-width: calc(100vw - var(--gem-nav-offset, 0px) - 80px);
+        max-width: min(calc(100vw - var(--gem-nav-offset, 0px) - 80px), var(--gem-nav-card-max, 340px));
         background: var(--card-bg);
         border: 1px solid var(--card-border);
         border-radius: 14px;
@@ -478,6 +478,12 @@
     let activeIdx = -1;
     let boundScroller = null;
     let scrollerRo = null;
+    let settleRaf = 0;
+    let settleUntil = 0;
+    let lastNavOffset = '';
+    let lastBarTop = '';
+    let lastBarMaxH = '';
+    let lastCardMax = '';
     let scrollRaf = 0;
     let scrollThrottleTimer = 0;
     let statusTimer = 0;
@@ -496,11 +502,30 @@
       return (window.visualViewport && window.visualViewport.height) || window.innerHeight || 640;
     }
 
+    function applyNavStyles(offsetStr, topStr, maxHStr, cardMaxStr) {
+      if (offsetStr !== lastNavOffset) {
+        lastNavOffset = offsetStr;
+        if (offsetStr) host.style.setProperty('--gem-nav-offset', offsetStr);
+        else host.style.removeProperty('--gem-nav-offset');
+      }
+      if (topStr !== lastBarTop) {
+        lastBarTop = topStr;
+        bar.style.top = topStr;
+      }
+      if (maxHStr !== lastBarMaxH) {
+        lastBarMaxH = maxHStr;
+        bar.style.maxHeight = maxHStr;
+      }
+      if (cardMaxStr !== lastCardMax) {
+        lastCardMax = cardMaxStr;
+        if (cardMaxStr) host.style.setProperty('--gem-nav-card-max', cardMaxStr);
+        else host.style.removeProperty('--gem-nav-card-max');
+      }
+    }
+
     function syncNavPosition() {
       if (!boundScroller || !boundScroller.isConnected) {
-        host.style.removeProperty('--gem-nav-offset');
-        bar.style.top = '';
-        bar.style.maxHeight = '';
+        applyNavStyles('', '', '', '');
         return;
       }
       const sr = boundScroller.getBoundingClientRect();
@@ -508,14 +533,42 @@
       const winW = document.documentElement.clientWidth || window.innerWidth || sr.right;
       const rightInset = Math.max(0, Math.round(winW - sr.right));
       const sbWidth = Math.max(0, boundScroller.offsetWidth - boundScroller.clientWidth);
-      host.style.setProperty('--gem-nav-offset', `${rightInset + sbWidth}px`);
+      const offsetStr = `${rightInset + sbWidth}px`;
+      const cardMaxStr = `${Math.max(180, Math.round(sr.width - 72))}px`;
+      let topStr = '';
+      let maxHStr = '';
       if (sr.height >= 160) {
-        bar.style.top = `${Math.round((sr.top + sr.bottom) / 2)}px`;
-        bar.style.maxHeight = `${Math.min(Math.round(getViewportHeight() * 0.66), Math.max(120, Math.round(sr.height - 28)))}px`;
-      } else {
-        bar.style.top = '';
-        bar.style.maxHeight = '';
+        topStr = `${Math.round((sr.top + sr.bottom) / 2)}px`;
+        maxHStr = `${Math.min(Math.round(getViewportHeight() * 0.66), Math.max(120, Math.round(sr.height - 28)))}px`;
       }
+      applyNavStyles(offsetStr, topStr, maxHStr, cardMaxStr);
+    }
+
+    function trackNavTransition(durationMs = 700) {
+      syncNavPosition();
+      const deadline = performance.now() + durationMs;
+      if (deadline > settleUntil) settleUntil = deadline;
+      if (settleRaf) return;
+      const step = () => {
+        settleRaf = 0;
+        syncNavPosition();
+        if (performance.now() < settleUntil && boundScroller && boundScroller.isConnected) {
+          settleRaf = requestAnimationFrame(step);
+        }
+      };
+      settleRaf = requestAnimationFrame(step);
+    }
+
+    function onTransitionOrAnimationEnd(e) {
+      if (!boundScroller || !boundScroller.isConnected) return;
+      const t = e.target;
+      if (t instanceof Element && (t === boundScroller || t.contains(boundScroller) || t.parentElement?.contains(boundScroller))) {
+        trackNavTransition(200);
+      }
+    }
+
+    function onWindowResize() {
+      trackNavTransition(300);
     }
 
     function positionCardAtY(anchorY, fallbackHeight) {
@@ -534,7 +587,8 @@
       card.style.top = `${Math.round(clampedTop)}px`;
     }
 
-    window.addEventListener('resize', syncNavPosition, { passive: true });
+    window.addEventListener('resize', onWindowResize, { passive: true });
+    document.addEventListener('transitionend', onTransitionOrAnimationEnd, true);
 
     function resetHoverVisuals() {
       for (const r of rows) {
@@ -724,6 +778,7 @@
         loadBtn.classList.toggle('loading', isLoading);
         loadBtn.replaceChildren(buildLoadIcon(isLoading));
       },
+      syncPosition: syncNavPosition,
       update(scroller, turns) {
         if (boundScroller !== scroller) {
           if (boundScroller) boundScroller.removeEventListener('scroll', onScrollerScroll);
@@ -735,7 +790,7 @@
           if (boundScroller) {
             boundScroller.addEventListener('scroll', onScrollerScroll, { passive: true });
             if (typeof ResizeObserver === 'function') {
-              scrollerRo = new ResizeObserver(syncNavPosition);
+              scrollerRo = new ResizeObserver(() => trackNavTransition(700));
               scrollerRo.observe(boundScroller);
             }
           }
@@ -767,7 +822,9 @@
         updateActiveFromScroll();
       },
       destroy() {
-        window.removeEventListener('resize', syncNavPosition);
+        window.removeEventListener('resize', onWindowResize);
+        document.removeEventListener('transitionend', onTransitionOrAnimationEnd, true);
+        if (settleRaf) cancelAnimationFrame(settleRaf);
         if (scrollerRo) {
           scrollerRo.disconnect();
           scrollerRo = null;
@@ -1314,6 +1371,7 @@
         syncScroller();
         return;
       }
+      if (navBar) navBar.syncPosition();
       tailTick++;
       if (tailTick % 10 === 0) pruneDisconnectedState();
       const turns = getTurns(activeScroller);
