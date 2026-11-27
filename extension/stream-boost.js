@@ -370,9 +370,11 @@ function installGeminiStreamOptimizer(pageWin) {
     const root = ev && ev.target instanceof Element ? ev.target : pageDoc;
     const katexObj = pageWin.katex;
     if (!katexObj || typeof katexObj.render !== 'function') return;
+    const skipFolded = root instanceof Element && root.getAttribute('data-gem-skip-folded') === '1';
     const nodes = root.querySelectorAll('[data-gem-dehydrated="1"]');
     for (let i = 0; i < nodes.length; i++) {
       const m = nodes[i];
+      if (skipFolded && m.closest('.__gem-block-folded, .__gem-li-folded')) continue;
       const tex = m.getAttribute('data-math');
       if (tex !== null) {
         try {

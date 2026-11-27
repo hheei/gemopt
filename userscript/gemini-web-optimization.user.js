@@ -936,6 +936,7 @@
         }
       }
       foldedBlocks.delete(el);
+      if (hasClass && onRehydrate) onRehydrate(el, false);
     }
 
     function foldBlock(el, measuredHeight) {
@@ -975,6 +976,7 @@
     function collectContainerBlocks(container) {
       const blocks = [];
       for (const child of container.children) {
+        if (child.classList && child.classList.contains('cdk-visually-hidden')) continue;
         if (isLargeList(child)) {
           ensureListObserved(child, container);
           for (const li of child.children) {
@@ -1159,13 +1161,14 @@
 
     function unfoldTurn(el, forceHook = false) {
       cancelDehydrate(el);
+      if (el.dataset) delete el.dataset.gemDehydrateDone;
       const wasFolded = el.classList.contains(FOLD_CLASS);
       if (wasFolded) {
         el.classList.remove(FOLD_CLASS);
         el.style.height = '';
         el.style.minHeight = '';
       }
-      if (onRehydrate) onRehydrate(el);
+      if (onRehydrate) onRehydrate(el, true);
       const firstView = !unfoldedSeen.has(el);
       if (firstView) unfoldedSeen.add(el);
       if (wasFolded || firstView || forceHook) {
@@ -1182,9 +1185,21 @@
       }
     }
 
+    const isCoarsePointer =
+      typeof window.matchMedia === 'function' && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+    let maxViewportHeight = window.innerHeight || 0;
+
     function isKeyboardEditing() {
+      // Only defer folding on touch devices when a soft keyboard visibly shrinks the viewport.
+      if (!isCoarsePointer) return false;
       const ae = document.activeElement;
-      return Boolean(ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable));
+      if (!ae || (ae.tagName !== 'TEXTAREA' && ae.tagName !== 'INPUT' && !ae.isContentEditable)) {
+        return false;
+      }
+      const curInner = window.innerHeight || 0;
+      if (curInner > maxViewportHeight) maxViewportHeight = curInner;
+      const vvH = window.visualViewport ? window.visualViewport.height : curInner;
+      return maxViewportHeight > 0 && vvH < maxViewportHeight * 0.85;
     }
 
     function syncWindowImmediate(scroller) {
@@ -1377,6 +1392,14 @@
       const turns = getTurns(activeScroller);
       if (turns.length === 0) return;
       const tailStart = Math.max(0, turns.length - keepTailTurns);
+      if (enabled && onDehydrate && dehydrateDelayMs) {
+        for (let i = 0; i < tailStart; i++) {
+          const t = turns[i];
+          if (t.classList.contains(FOLD_CLASS) && !t.dataset.gemDehydrateDone && !dehydrateTimers.has(t)) {
+            scheduleDehydrate(t);
+          }
+        }
+      }
       if (enabled && blockContainerSelector) {
         for (let i = tailStart; i < turns.length; i++) {
           attachBlocksInTurn(turns[i]);
@@ -1410,10 +1433,11 @@
     }
 
     function handleBeforePrint() {
+      for (const b of Array.from(foldedBlocks)) unfoldBlock(b);
       if (onRehydrate && activeScroller) {
         for (const turn of getTurns(activeScroller)) {
           cancelDehydrate(turn);
-          onRehydrate(turn);
+          onRehydrate(turn, false);
         }
       }
     }
@@ -1844,9 +1868,11 @@
       const root = ev && ev.target instanceof Element ? ev.target : pageDoc;
       const katexObj = pageWin.katex;
       if (!katexObj || typeof katexObj.render !== 'function') return;
+      const skipFolded = root instanceof Element && root.getAttribute('data-gem-skip-folded') === '1';
       const nodes = root.querySelectorAll('[data-gem-dehydrated="1"]');
       for (let i = 0; i < nodes.length; i++) {
         const m = nodes[i];
+        if (skipFolded && m.closest('.__gem-block-folded, .__gem-li-folded')) continue;
         const tex = m.getAttribute('data-math');
         if (tex !== null) {
           try {
@@ -2512,12 +2538,23 @@
         m.dataset.gemDehydrated = '1';
         m.textContent = '';
       }
+      turn.dataset.gemDehydrateDone = '1';
     }
 
-    function rehydrateTurnMath(turn) {
-      if (!turn || !turn.querySelector('[data-gem-dehydrated="1"]')) return;
-      turn.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
-      const remaining = turn.querySelectorAll('[data-gem-dehydrated="1"]');
+    function rehydrateTurnMath(turn, skipFoldedBlocks = false) {
+      if (!turn) return;
+      if (turn.dataset) delete turn.dataset.gemDehydrateDone;
+      if (!turn.querySelector('[data-gem-dehydrated="1"]')) return;
+      if (skipFoldedBlocks) turn.setAttribute('data-gem-skip-folded', '1');
+      try {
+        turn.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
+      } finally {
+        if (skipFoldedBlocks) turn.removeAttribute('data-gem-skip-folded');
+      }
+      let remaining = Array.from(turn.querySelectorAll('[data-gem-dehydrated="1"]'));
+      if (skipFoldedBlocks) {
+        remaining = remaining.filter((m) => !m.closest(`.${BLOCK_FOLD_CLASS}, .${LI_FOLD_CLASS}`));
+      }
       if (!remaining.length) return;
       const katexObj = (pageWin && pageWin.katex) || globalThis.katex;
       for (const m of remaining) {
@@ -2554,13 +2591,15 @@
       },
       dehydrateDelayMs: CONFIG.dehydrateFoldedMath ? 4000 : 0,
       onDehydrate: dehydrateTurnMath,
-      onRehydrate: (turn) => {
-        rehydrateTurnMath(turn);
+      onRehydrate: (turn, skipFoldedBlocks = true) => {
+        rehydrateTurnMath(turn, skipFoldedBlocks);
         markTaggedKatex(turn);
       },
       pollTailForUnfold: CONFIG.centerImages,
       enableLoadAll: true,
-      blockContainerSelector: CONFIG.streamContentVisibility ? 'div.markdown.markdown-main-panel' : null,
+      blockContainerSelector: CONFIG.streamContentVisibility
+        ? 'div.markdown.markdown-main-panel, user-query div.query-text'
+        : null,
       keepTailBlocks: CONFIG.keepTailBlocks,
       getTurnPreview(turn) {
         const promptEl =
