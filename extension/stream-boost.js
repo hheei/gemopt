@@ -705,6 +705,7 @@ function installGeminiStreamOptimizer(pageWin) {
   let sanPatched = false;
   let zzfPatched = false;
   let z5bPatched = false;
+  let closureScanDone = false;
 
   function hasSetWith(obj, a, b) {
     if (!obj || typeof obj !== 'object') return false;
@@ -829,7 +830,10 @@ function installGeminiStreamOptimizer(pageWin) {
         }
       }
     }
-    return sanPatched && zzfPatched && z5bPatched;
+    if (keys.length > 2000) {
+      closureScanDone = true;
+    }
+    return (sanPatched && zzfPatched && z5bPatched) || closureScanDone;
   }
 
   function installLargePasteBoost() {
@@ -935,7 +939,7 @@ function installGeminiStreamOptimizer(pageWin) {
       const needsKatex = !katexDone || (pageWin.katex && pageWin.katex.render && !pageWin.katex.render.__gemPatched);
       if (needsKatex) katexDone = installKatexCache();
       if (!closureDone) closureDone = installClosureHooks();
-      if ((katexDone && closureDone && attempts >= 4) || attempts >= 40) {
+      if ((katexDone && closureDone) || attempts >= 40) {
         pageWin.clearInterval(retryTimer);
         retryTimer = null;
       }

@@ -1540,6 +1540,11 @@
         deep-research-immersive-panel {
           contain: layout style !important;
         }
+        deep-research-source-lists,
+        thinking-panel {
+          content-visibility: auto;
+          contain-intrinsic-size: auto 300px;
+        }
         infinite-scroller.chat-history {
           contain: layout style !important;
         }

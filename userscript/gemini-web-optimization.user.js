@@ -2222,6 +2222,7 @@
     let sanPatched = false;
     let zzfPatched = false;
     let z5bPatched = false;
+    let closureScanDone = false;
 
     function hasSetWith(obj, a, b) {
       if (!obj || typeof obj !== 'object') return false;
@@ -2346,7 +2347,10 @@
           }
         }
       }
-      return sanPatched && zzfPatched && z5bPatched;
+      if (keys.length > 2000) {
+        closureScanDone = true;
+      }
+      return (sanPatched && zzfPatched && z5bPatched) || closureScanDone;
     }
 
     function installLargePasteBoost() {
@@ -2452,7 +2456,7 @@
         const needsKatex = !katexDone || (pageWin.katex && pageWin.katex.render && !pageWin.katex.render.__gemPatched);
         if (needsKatex) katexDone = installKatexCache();
         if (!closureDone) closureDone = installClosureHooks();
-        if ((katexDone && closureDone && attempts >= 4) || attempts >= 40) {
+        if ((katexDone && closureDone) || attempts >= 40) {
           pageWin.clearInterval(retryTimer);
           retryTimer = null;
         }
@@ -2526,6 +2530,11 @@
         }
         deep-research-immersive-panel {
           contain: layout style !important;
+        }
+        deep-research-source-lists,
+        thinking-panel {
+          content-visibility: auto;
+          contain-intrinsic-size: auto 300px;
         }
         infinite-scroller.chat-history {
           contain: layout style !important;
