@@ -832,6 +832,9 @@
     getTurnPreview,
     enableLoadAll = false,
     pollTailForUnfold = false,
+    showNavBar = true,
+    enableExtBadge = true,
+    onToggleCallback = null,
     blockContainerSelector = null,
     keepTailBlocks = 6,
     dehydrateDelayMs = 0,
@@ -891,7 +894,11 @@
       if (!dehydrateDelayMs || !onDehydrate || !turn || dehydrateTimers.has(turn)) return;
       const tid = setTimeout(() => {
         dehydrateTimers.delete(turn);
-        if (!enabled || !turn.isConnected || !turn.classList.contains(FOLD_CLASS)) return;
+        const stillFolded =
+          turn.classList.contains(FOLD_CLASS) ||
+          turn.classList.contains(BLOCK_FOLD_CLASS) ||
+          turn.classList.contains(LI_FOLD_CLASS);
+        if (!enabled || !turn.isConnected || !stillFolded) return;
         onDehydrate(turn);
       }, dehydrateDelayMs);
       dehydrateTimers.set(turn, tid);
@@ -901,6 +908,7 @@
 
     function unfoldBlock(el) {
       if (!el) return;
+      cancelDehydrate(el);
       const hasClass = el.classList.contains(BLOCK_FOLD_CLASS) || el.classList.contains(LI_FOLD_CLASS);
       if (hasClass) {
         el.classList.remove(BLOCK_FOLD_CLASS, LI_FOLD_CLASS);
@@ -946,6 +954,7 @@
       el.style.setProperty('min-height', px, 'important');
       el.classList.add(el.tagName === 'LI' ? LI_FOLD_CLASS : BLOCK_FOLD_CLASS);
       foldedBlocks.add(el);
+      scheduleDehydrate(el);
     }
 
     function ensureListObserved(listEl, container) {
@@ -1033,23 +1042,25 @@
       }
     }
 
-    const navBar = createTurnNavBar({
-      getTurnPreview,
-      onToggle: () => toggleVirtualizer(),
-      onSelectTurn(turn, idx) {
-        if (!activeScroller) return;
-        const turns = getTurns(activeScroller);
-        for (let i = Math.max(0, idx - 1); i <= Math.min(turns.length - 1, idx + 1); i++) {
-          unfoldTurn(turns[i]);
-        }
-        unfoldTopBlocksInTurn(turn, 6);
-        const sr = activeScroller.getBoundingClientRect();
-        const tr = turn.getBoundingClientRect();
-        const targetTop = Math.max(0, activeScroller.scrollTop + (tr.top - sr.top) - 24);
-        activeScroller.scrollTop = targetTop;
-        syncWindowImmediate(activeScroller);
-      },
-    });
+    const navBar = showNavBar
+      ? createTurnNavBar({
+          getTurnPreview,
+          onToggle: () => toggleVirtualizer(),
+          onSelectTurn(turn, idx) {
+            if (!activeScroller) return;
+            const turns = getTurns(activeScroller);
+            for (let i = Math.max(0, idx - 1); i <= Math.min(turns.length - 1, idx + 1); i++) {
+              unfoldTurn(turns[i]);
+            }
+            unfoldTopBlocksInTurn(turn, 6);
+            const sr = activeScroller.getBoundingClientRect();
+            const tr = turn.getBoundingClientRect();
+            const targetTop = Math.max(0, activeScroller.scrollTop + (tr.top - sr.top) - 24);
+            activeScroller.scrollTop = targetTop;
+            syncWindowImmediate(activeScroller);
+          },
+        })
+      : null;
     if (navBar && enableLoadAll) {
       navBar.setLoadAll(async () => {
         if (loadingAll) {
@@ -1115,7 +1126,7 @@
     }
 
     function scheduleBadgeUpdate() {
-      if (!HAS_CHROME_EXT) return;
+      if (!HAS_CHROME_EXT || !enableExtBadge) return;
       clearTimeout(badgeTimer);
       badgeTimer = setTimeout(() => {
         const foldedCount = countFolded(activeScroller);
@@ -1399,8 +1410,9 @@
       }
     }, 900);
 
-    function toggleVirtualizer() {
-      enabled = !enabled;
+    function setVirtualizerEnabled(nextEnabled) {
+      if (enabled === Boolean(nextEnabled)) return enabled;
+      enabled = Boolean(nextEnabled);
       if (enabled) {
         const scroller = document.querySelector(scrollerSelector);
         if (scroller) {
@@ -1414,6 +1426,12 @@
       if (navBar) navBar.setEnabled(enabled);
       scheduleBadgeUpdate();
       return enabled;
+    }
+
+    function toggleVirtualizer() {
+      const next = setVirtualizerEnabled(!enabled);
+      if (onToggleCallback) onToggleCallback(next);
+      return next;
     }
 
     function handleBeforePrint() {
@@ -1441,7 +1459,7 @@
     }
 
     let onRuntimeMessage = null;
-    if (HAS_CHROME_EXT) {
+    if (HAS_CHROME_EXT && enableExtBadge) {
       onRuntimeMessage = (msg, _sender, sendResponse) => {
         if (!msg) return;
         if (msg.type === 'TOGGLE') {
@@ -1477,6 +1495,7 @@
 
     return {
       toggle: toggleVirtualizer,
+      setEnabled: setVirtualizerEnabled,
     };
   }
 
@@ -1510,6 +1529,16 @@
         div#chat-history,
         input-container {
           contain: style !important;
+        }
+        div.ql-editor.textarea {
+          contain: layout style !important;
+        }
+        div.ql-editor.textarea > p {
+          content-visibility: auto;
+          contain-intrinsic-size: auto 24px;
+        }
+        deep-research-immersive-panel {
+          contain: layout style !important;
         }
         infinite-scroller.chat-history {
           contain: layout style !important;
@@ -1641,7 +1670,14 @@
 
     function dehydrateTurnMath(turn) {
       if (!CONFIG.dehydrateFoldedMath || !turn) return;
+      const targets = [];
+      if (turn.matches && turn.matches('.math-inline[data-math], .math-block[data-math]')) {
+        targets.push(turn);
+      }
       for (const m of turn.querySelectorAll('.math-inline[data-math], .math-block[data-math]')) {
+        targets.push(m);
+      }
+      for (const m of targets) {
         if (!m.firstChild || m.dataset.gemDehydrated === '1') continue;
         if (m.querySelector('response-element, source-footnote, a, button')) continue;
         m.dataset.gemDehydrated = '1';
@@ -1653,14 +1689,23 @@
     function rehydrateTurnMath(turn, skipFoldedBlocks = false) {
       if (!turn) return;
       if (turn.dataset) delete turn.dataset.gemDehydrateDone;
-      if (!turn.querySelector('[data-gem-dehydrated="1"]')) return;
+      const hasDehydrated =
+        (turn.getAttribute && turn.getAttribute('data-gem-dehydrated') === '1') ||
+        Boolean(turn.querySelector('[data-gem-dehydrated="1"]'));
+      if (!hasDehydrated) return;
       if (skipFoldedBlocks) turn.setAttribute('data-gem-skip-folded', '1');
       try {
         turn.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
       } finally {
         if (skipFoldedBlocks) turn.removeAttribute('data-gem-skip-folded');
       }
-      let remaining = Array.from(turn.querySelectorAll('[data-gem-dehydrated="1"]'));
+      let remaining = [];
+      if (turn.getAttribute && turn.getAttribute('data-gem-dehydrated') === '1') {
+        remaining.push(turn);
+      }
+      for (const m of turn.querySelectorAll('[data-gem-dehydrated="1"]')) {
+        remaining.push(m);
+      }
       if (skipFoldedBlocks) {
         remaining = remaining.filter((m) => !m.closest(`.${BLOCK_FOLD_CLASS}, .${LI_FOLD_CLASS}`));
       }
@@ -1685,11 +1730,37 @@
       }
     }
 
+    const panelVirtualizer = createTurnVirtualizer({
+      scrollerSelector: 'deep-research-immersive-panel > div.container',
+      turnSelector: 'response-container',
+      keepTailTurns: 1,
+      preloadMargin: CONFIG.preloadMargin,
+      showNavBar: false,
+      enableExtBadge: false,
+      onBeforeAttach: () => {
+        ensureStyleTag(WIDE_STYLE_ID, buildWideCss());
+        markTaggedKatex(document);
+      },
+      onUnfold: (turn) => {
+        centerTurnImages(turn);
+        markTaggedKatex(turn);
+      },
+      dehydrateDelayMs: CONFIG.dehydrateFoldedMath ? 4000 : 0,
+      onDehydrate: dehydrateTurnMath,
+      onRehydrate: (turn, skipFoldedBlocks = true) => {
+        rehydrateTurnMath(turn, skipFoldedBlocks);
+        markTaggedKatex(turn);
+      },
+      blockContainerSelector: CONFIG.streamContentVisibility ? 'div.markdown.markdown-main-panel' : null,
+      keepTailBlocks: CONFIG.keepTailBlocks,
+    });
+
     const virtualizer = createTurnVirtualizer({
       scrollerSelector: '#chat-history > infinite-scroller.chat-history, infinite-scroller.chat-history',
       turnSelector: 'div.conversation-container',
       keepTailTurns: CONFIG.keepTailTurns,
       preloadMargin: CONFIG.preloadMargin,
+      onToggleCallback: (nextEnabled) => panelVirtualizer.setEnabled(nextEnabled),
       onBeforeAttach: () => {
         ensureStyleTag(WIDE_STYLE_ID, buildWideCss());
         markTaggedKatex(document);

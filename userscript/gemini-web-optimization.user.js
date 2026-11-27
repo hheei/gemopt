@@ -848,6 +848,9 @@
     getTurnPreview,
     enableLoadAll = false,
     pollTailForUnfold = false,
+    showNavBar = true,
+    enableExtBadge = true,
+    onToggleCallback = null,
     blockContainerSelector = null,
     keepTailBlocks = 6,
     dehydrateDelayMs = 0,
@@ -907,7 +910,11 @@
       if (!dehydrateDelayMs || !onDehydrate || !turn || dehydrateTimers.has(turn)) return;
       const tid = setTimeout(() => {
         dehydrateTimers.delete(turn);
-        if (!enabled || !turn.isConnected || !turn.classList.contains(FOLD_CLASS)) return;
+        const stillFolded =
+          turn.classList.contains(FOLD_CLASS) ||
+          turn.classList.contains(BLOCK_FOLD_CLASS) ||
+          turn.classList.contains(LI_FOLD_CLASS);
+        if (!enabled || !turn.isConnected || !stillFolded) return;
         onDehydrate(turn);
       }, dehydrateDelayMs);
       dehydrateTimers.set(turn, tid);
@@ -917,6 +924,7 @@
 
     function unfoldBlock(el) {
       if (!el) return;
+      cancelDehydrate(el);
       const hasClass = el.classList.contains(BLOCK_FOLD_CLASS) || el.classList.contains(LI_FOLD_CLASS);
       if (hasClass) {
         el.classList.remove(BLOCK_FOLD_CLASS, LI_FOLD_CLASS);
@@ -962,6 +970,7 @@
       el.style.setProperty('min-height', px, 'important');
       el.classList.add(el.tagName === 'LI' ? LI_FOLD_CLASS : BLOCK_FOLD_CLASS);
       foldedBlocks.add(el);
+      scheduleDehydrate(el);
     }
 
     function ensureListObserved(listEl, container) {
@@ -1049,23 +1058,25 @@
       }
     }
 
-    const navBar = createTurnNavBar({
-      getTurnPreview,
-      onToggle: () => toggleVirtualizer(),
-      onSelectTurn(turn, idx) {
-        if (!activeScroller) return;
-        const turns = getTurns(activeScroller);
-        for (let i = Math.max(0, idx - 1); i <= Math.min(turns.length - 1, idx + 1); i++) {
-          unfoldTurn(turns[i]);
-        }
-        unfoldTopBlocksInTurn(turn, 6);
-        const sr = activeScroller.getBoundingClientRect();
-        const tr = turn.getBoundingClientRect();
-        const targetTop = Math.max(0, activeScroller.scrollTop + (tr.top - sr.top) - 24);
-        activeScroller.scrollTop = targetTop;
-        syncWindowImmediate(activeScroller);
-      },
-    });
+    const navBar = showNavBar
+      ? createTurnNavBar({
+          getTurnPreview,
+          onToggle: () => toggleVirtualizer(),
+          onSelectTurn(turn, idx) {
+            if (!activeScroller) return;
+            const turns = getTurns(activeScroller);
+            for (let i = Math.max(0, idx - 1); i <= Math.min(turns.length - 1, idx + 1); i++) {
+              unfoldTurn(turns[i]);
+            }
+            unfoldTopBlocksInTurn(turn, 6);
+            const sr = activeScroller.getBoundingClientRect();
+            const tr = turn.getBoundingClientRect();
+            const targetTop = Math.max(0, activeScroller.scrollTop + (tr.top - sr.top) - 24);
+            activeScroller.scrollTop = targetTop;
+            syncWindowImmediate(activeScroller);
+          },
+        })
+      : null;
     if (navBar && enableLoadAll) {
       navBar.setLoadAll(async () => {
         if (loadingAll) {
@@ -1131,7 +1142,7 @@
     }
 
     function scheduleBadgeUpdate() {
-      if (!HAS_CHROME_EXT) return;
+      if (!HAS_CHROME_EXT || !enableExtBadge) return;
       clearTimeout(badgeTimer);
       badgeTimer = setTimeout(() => {
         const foldedCount = countFolded(activeScroller);
@@ -1415,8 +1426,9 @@
       }
     }, 900);
 
-    function toggleVirtualizer() {
-      enabled = !enabled;
+    function setVirtualizerEnabled(nextEnabled) {
+      if (enabled === Boolean(nextEnabled)) return enabled;
+      enabled = Boolean(nextEnabled);
       if (enabled) {
         const scroller = document.querySelector(scrollerSelector);
         if (scroller) {
@@ -1430,6 +1442,12 @@
       if (navBar) navBar.setEnabled(enabled);
       scheduleBadgeUpdate();
       return enabled;
+    }
+
+    function toggleVirtualizer() {
+      const next = setVirtualizerEnabled(!enabled);
+      if (onToggleCallback) onToggleCallback(next);
+      return next;
     }
 
     function handleBeforePrint() {
@@ -1457,7 +1475,7 @@
     }
 
     let onRuntimeMessage = null;
-    if (HAS_CHROME_EXT) {
+    if (HAS_CHROME_EXT && enableExtBadge) {
       onRuntimeMessage = (msg, _sender, sendResponse) => {
         if (!msg) return;
         if (msg.type === 'TOGGLE') {
@@ -1493,6 +1511,7 @@
 
     return {
       toggle: toggleVirtualizer,
+      setEnabled: setVirtualizerEnabled,
     };
   }
 
@@ -1869,7 +1888,12 @@
       const katexObj = pageWin.katex;
       if (!katexObj || typeof katexObj.render !== 'function') return;
       const skipFolded = root instanceof Element && root.getAttribute('data-gem-skip-folded') === '1';
-      const nodes = root.querySelectorAll('[data-gem-dehydrated="1"]');
+      const nodes = [];
+      if (root instanceof Element && root.getAttribute('data-gem-dehydrated') === '1') {
+        nodes.push(root);
+      }
+      const desc = root.querySelectorAll('[data-gem-dehydrated="1"]');
+      for (let i = 0; i < desc.length; i++) nodes.push(desc[i]);
       for (let i = 0; i < nodes.length; i++) {
         const m = nodes[i];
         if (skipFolded && m.closest('.__gem-block-folded, .__gem-li-folded')) continue;
@@ -2325,7 +2349,98 @@
       return sanPatched && zzfPatched && z5bPatched;
     }
 
+    function installLargePasteBoost() {
+      const getLengthFast = (ql, q) => {
+        if (q && typeof q.getLength === 'function') return q.getLength();
+        return ql.children.length >= 40 ? 3000 : ql.textContent.length;
+      };
+
+      const syncSpellcheck = (ql, q) => {
+        const len = getLengthFast(ql, q);
+        if (len >= 2500 && ql.spellcheck) {
+          ql.spellcheck = false;
+        } else if (len < 1500 && !ql.spellcheck) {
+          ql.spellcheck = true;
+        }
+      };
+
+      const onPaste = (ev) => {
+        if (!ev || ev.defaultPrevented) return;
+        const target = ev.target instanceof Element ? ev.target : ev.target && ev.target.parentElement;
+        const ql = target && target.closest && target.closest('div.ql-editor');
+        if (!ql) return;
+        const cd = ev.clipboardData;
+        if (!cd) return;
+        if (cd.files && cd.files.length > 0) return;
+        if (cd.items) {
+          for (let i = 0; i < cd.items.length; i++) {
+            const item = cd.items[i];
+            if (item.kind === 'file' || (item.type && item.type.indexOf('image/') === 0)) return;
+          }
+        }
+        const rawText = cd.getData('text/plain');
+        if (!rawText) return;
+        let lines = 0;
+        for (let i = rawText.indexOf('\n'); i !== -1; i = rawText.indexOf('\n', i + 1)) {
+          lines++;
+          if (lines >= 60) break;
+        }
+        const hasHtml = Boolean(cd.types && Array.prototype.includes.call(cd.types, 'text/html'));
+        const isLargePlain = !hasHtml && (rawText.length >= 1500 || lines >= 20);
+        const isHugeAny = rawText.length >= 4000 || lines >= 60;
+        if (!isLargePlain && !isHugeAny) return;
+
+        const rich = ql.closest('rich-textarea');
+        const q = rich && rich.__quill;
+        if (!q || typeof q.insertText !== 'function') return;
+        if (typeof q.isEnabled === 'function' && !q.isEnabled()) return;
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+
+        const text = rawText.replace(/\r\n?/g, '\n');
+        if (text.length >= 2500 || lines >= 40) {
+          ql.spellcheck = false;
+        }
+        const docLen = typeof q.getLength === 'function' ? q.getLength() : 1;
+        const sel = (typeof q.getSelection === 'function' && q.getSelection(true)) || {
+          index: Math.max(0, docLen - 1),
+          length: 0,
+        };
+        if (sel.length > 0 && typeof q.deleteText === 'function') {
+          q.deleteText(sel.index, sel.length, 'user');
+        }
+        q.insertText(sel.index, text, 'user');
+        const newIdx = sel.index + text.length;
+        if (typeof q.setSelection === 'function') {
+          q.setSelection(newIdx, 0, 'silent');
+        }
+        ql.dispatchEvent(new Event('input', { bubbles: true }));
+        if (typeof q.getLength !== 'function' || newIdx >= q.getLength() - 2) {
+          ql.scrollTop = ql.scrollHeight;
+        }
+      };
+
+      const onInput = (ev) => {
+        const target = ev.target instanceof Element ? ev.target : ev.target && ev.target.parentElement;
+        const ql = target && target.closest && target.closest('div.ql-editor');
+        if (!ql) return;
+        const rich = ql.closest('rich-textarea');
+        syncSpellcheck(ql, rich && rich.__quill);
+      };
+
+      pageDoc.addEventListener('paste', onPaste, true);
+      pageDoc.addEventListener('input', onInput, true);
+      pageDoc.addEventListener('focusin', onInput, true);
+      teardowns.push(() => {
+        pageDoc.removeEventListener('paste', onPaste, true);
+        pageDoc.removeEventListener('input', onInput, true);
+        pageDoc.removeEventListener('focusin', onInput, true);
+      });
+    }
+
     installReplaceWithFastPath();
+    installLargePasteBoost();
     let katexDone = installKatexCache();
     let closureDone = installClosureHooks();
 
@@ -2401,6 +2516,16 @@
         div#chat-history,
         input-container {
           contain: style !important;
+        }
+        div.ql-editor.textarea {
+          contain: layout style !important;
+        }
+        div.ql-editor.textarea > p {
+          content-visibility: auto;
+          contain-intrinsic-size: auto 24px;
+        }
+        deep-research-immersive-panel {
+          contain: layout style !important;
         }
         infinite-scroller.chat-history {
           contain: layout style !important;
@@ -2532,7 +2657,14 @@
 
     function dehydrateTurnMath(turn) {
       if (!CONFIG.dehydrateFoldedMath || !turn) return;
+      const targets = [];
+      if (turn.matches && turn.matches('.math-inline[data-math], .math-block[data-math]')) {
+        targets.push(turn);
+      }
       for (const m of turn.querySelectorAll('.math-inline[data-math], .math-block[data-math]')) {
+        targets.push(m);
+      }
+      for (const m of targets) {
         if (!m.firstChild || m.dataset.gemDehydrated === '1') continue;
         if (m.querySelector('response-element, source-footnote, a, button')) continue;
         m.dataset.gemDehydrated = '1';
@@ -2544,14 +2676,23 @@
     function rehydrateTurnMath(turn, skipFoldedBlocks = false) {
       if (!turn) return;
       if (turn.dataset) delete turn.dataset.gemDehydrateDone;
-      if (!turn.querySelector('[data-gem-dehydrated="1"]')) return;
+      const hasDehydrated =
+        (turn.getAttribute && turn.getAttribute('data-gem-dehydrated') === '1') ||
+        Boolean(turn.querySelector('[data-gem-dehydrated="1"]'));
+      if (!hasDehydrated) return;
       if (skipFoldedBlocks) turn.setAttribute('data-gem-skip-folded', '1');
       try {
         turn.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
       } finally {
         if (skipFoldedBlocks) turn.removeAttribute('data-gem-skip-folded');
       }
-      let remaining = Array.from(turn.querySelectorAll('[data-gem-dehydrated="1"]'));
+      let remaining = [];
+      if (turn.getAttribute && turn.getAttribute('data-gem-dehydrated') === '1') {
+        remaining.push(turn);
+      }
+      for (const m of turn.querySelectorAll('[data-gem-dehydrated="1"]')) {
+        remaining.push(m);
+      }
       if (skipFoldedBlocks) {
         remaining = remaining.filter((m) => !m.closest(`.${BLOCK_FOLD_CLASS}, .${LI_FOLD_CLASS}`));
       }
@@ -2576,11 +2717,37 @@
       }
     }
 
+    const panelVirtualizer = createTurnVirtualizer({
+      scrollerSelector: 'deep-research-immersive-panel > div.container',
+      turnSelector: 'response-container',
+      keepTailTurns: 1,
+      preloadMargin: CONFIG.preloadMargin,
+      showNavBar: false,
+      enableExtBadge: false,
+      onBeforeAttach: () => {
+        ensureStyleTag(WIDE_STYLE_ID, buildWideCss());
+        markTaggedKatex(document);
+      },
+      onUnfold: (turn) => {
+        centerTurnImages(turn);
+        markTaggedKatex(turn);
+      },
+      dehydrateDelayMs: CONFIG.dehydrateFoldedMath ? 4000 : 0,
+      onDehydrate: dehydrateTurnMath,
+      onRehydrate: (turn, skipFoldedBlocks = true) => {
+        rehydrateTurnMath(turn, skipFoldedBlocks);
+        markTaggedKatex(turn);
+      },
+      blockContainerSelector: CONFIG.streamContentVisibility ? 'div.markdown.markdown-main-panel' : null,
+      keepTailBlocks: CONFIG.keepTailBlocks,
+    });
+
     const virtualizer = createTurnVirtualizer({
       scrollerSelector: '#chat-history > infinite-scroller.chat-history, infinite-scroller.chat-history',
       turnSelector: 'div.conversation-container',
       keepTailTurns: CONFIG.keepTailTurns,
       preloadMargin: CONFIG.preloadMargin,
+      onToggleCallback: (nextEnabled) => panelVirtualizer.setEnabled(nextEnabled),
       onBeforeAttach: () => {
         ensureStyleTag(WIDE_STYLE_ID, buildWideCss());
         markTaggedKatex(document);

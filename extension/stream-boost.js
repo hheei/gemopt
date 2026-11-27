@@ -371,7 +371,12 @@ function installGeminiStreamOptimizer(pageWin) {
     const katexObj = pageWin.katex;
     if (!katexObj || typeof katexObj.render !== 'function') return;
     const skipFolded = root instanceof Element && root.getAttribute('data-gem-skip-folded') === '1';
-    const nodes = root.querySelectorAll('[data-gem-dehydrated="1"]');
+    const nodes = [];
+    if (root instanceof Element && root.getAttribute('data-gem-dehydrated') === '1') {
+      nodes.push(root);
+    }
+    const desc = root.querySelectorAll('[data-gem-dehydrated="1"]');
+    for (let i = 0; i < desc.length; i++) nodes.push(desc[i]);
     for (let i = 0; i < nodes.length; i++) {
       const m = nodes[i];
       if (skipFolded && m.closest('.__gem-block-folded, .__gem-li-folded')) continue;
@@ -827,7 +832,98 @@ function installGeminiStreamOptimizer(pageWin) {
     return sanPatched && zzfPatched && z5bPatched;
   }
 
+  function installLargePasteBoost() {
+    const getLengthFast = (ql, q) => {
+      if (q && typeof q.getLength === 'function') return q.getLength();
+      return ql.children.length >= 40 ? 3000 : ql.textContent.length;
+    };
+
+    const syncSpellcheck = (ql, q) => {
+      const len = getLengthFast(ql, q);
+      if (len >= 2500 && ql.spellcheck) {
+        ql.spellcheck = false;
+      } else if (len < 1500 && !ql.spellcheck) {
+        ql.spellcheck = true;
+      }
+    };
+
+    const onPaste = (ev) => {
+      if (!ev || ev.defaultPrevented) return;
+      const target = ev.target instanceof Element ? ev.target : ev.target && ev.target.parentElement;
+      const ql = target && target.closest && target.closest('div.ql-editor');
+      if (!ql) return;
+      const cd = ev.clipboardData;
+      if (!cd) return;
+      if (cd.files && cd.files.length > 0) return;
+      if (cd.items) {
+        for (let i = 0; i < cd.items.length; i++) {
+          const item = cd.items[i];
+          if (item.kind === 'file' || (item.type && item.type.indexOf('image/') === 0)) return;
+        }
+      }
+      const rawText = cd.getData('text/plain');
+      if (!rawText) return;
+      let lines = 0;
+      for (let i = rawText.indexOf('\n'); i !== -1; i = rawText.indexOf('\n', i + 1)) {
+        lines++;
+        if (lines >= 60) break;
+      }
+      const hasHtml = Boolean(cd.types && Array.prototype.includes.call(cd.types, 'text/html'));
+      const isLargePlain = !hasHtml && (rawText.length >= 1500 || lines >= 20);
+      const isHugeAny = rawText.length >= 4000 || lines >= 60;
+      if (!isLargePlain && !isHugeAny) return;
+
+      const rich = ql.closest('rich-textarea');
+      const q = rich && rich.__quill;
+      if (!q || typeof q.insertText !== 'function') return;
+      if (typeof q.isEnabled === 'function' && !q.isEnabled()) return;
+
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+
+      const text = rawText.replace(/\r\n?/g, '\n');
+      if (text.length >= 2500 || lines >= 40) {
+        ql.spellcheck = false;
+      }
+      const docLen = typeof q.getLength === 'function' ? q.getLength() : 1;
+      const sel = (typeof q.getSelection === 'function' && q.getSelection(true)) || {
+        index: Math.max(0, docLen - 1),
+        length: 0,
+      };
+      if (sel.length > 0 && typeof q.deleteText === 'function') {
+        q.deleteText(sel.index, sel.length, 'user');
+      }
+      q.insertText(sel.index, text, 'user');
+      const newIdx = sel.index + text.length;
+      if (typeof q.setSelection === 'function') {
+        q.setSelection(newIdx, 0, 'silent');
+      }
+      ql.dispatchEvent(new Event('input', { bubbles: true }));
+      if (typeof q.getLength !== 'function' || newIdx >= q.getLength() - 2) {
+        ql.scrollTop = ql.scrollHeight;
+      }
+    };
+
+    const onInput = (ev) => {
+      const target = ev.target instanceof Element ? ev.target : ev.target && ev.target.parentElement;
+      const ql = target && target.closest && target.closest('div.ql-editor');
+      if (!ql) return;
+      const rich = ql.closest('rich-textarea');
+      syncSpellcheck(ql, rich && rich.__quill);
+    };
+
+    pageDoc.addEventListener('paste', onPaste, true);
+    pageDoc.addEventListener('input', onInput, true);
+    pageDoc.addEventListener('focusin', onInput, true);
+    teardowns.push(() => {
+      pageDoc.removeEventListener('paste', onPaste, true);
+      pageDoc.removeEventListener('input', onInput, true);
+      pageDoc.removeEventListener('focusin', onInput, true);
+    });
+  }
+
   installReplaceWithFastPath();
+  installLargePasteBoost();
   let katexDone = installKatexCache();
   let closureDone = installClosureHooks();
 
