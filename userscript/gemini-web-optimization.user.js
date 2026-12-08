@@ -103,6 +103,11 @@
         }
         ${sel}.${FOLD_CLASS} > * {
           display: none !important;
+        }
+        ${sel}.${FOLD_CLASS} *,
+        .${BLOCK_FOLD_CLASS} * {
+          animation: none !important;
+          transition: none !important;
         }`
       )
       .join('\n');
@@ -2027,7 +2032,6 @@
     }
 
     function splitTopLevelHtml(str) {
-      if (/<(?:script|style)[\s>]/i.test(str)) return null;
       const ends = [];
       const len = str.length;
       let i = 0;
@@ -2071,6 +2075,20 @@
         }
         if (k >= len) return null;
         const selfClose = str.charCodeAt(k - 1) === 47 || VOID_TAGS.has(tag);
+        if (!isClose && !selfClose && (tag === 'script' || tag === 'style')) {
+          // RAWTEXT elements (<script>/<style>) may contain bare '<'; jump straight to closing tag.
+          const closeRe = tag === 'script' ? /<\/script\s*>/gi : /<\/style\s*>/gi;
+          closeRe.lastIndex = k + 1;
+          const m = closeRe.exec(str);
+          if (!m) return null;
+          i = closeRe.lastIndex;
+          if (depth === 0) {
+            ends.push(i);
+            lastCommitted = i;
+            blockStart = -1;
+          }
+          continue;
+        }
         if (isClose) {
           if (depth === 0) return null;
           depth--;
@@ -2144,7 +2162,7 @@
       }
 
       function setBlockCached(key, val) {
-        if (key.length > 65536 || val.length > 65536) return;
+        if (key.length > 262144 || val.length > 262144) return;
         const cost = key.length + val.length;
         if (blockCache.has(key)) {
           const prev = blockCache.get(key);
@@ -2370,10 +2388,11 @@
               };
               pageWin.addEventListener('pointerdown', markInput, { passive: true, capture: true });
               pageWin.addEventListener('keydown', markInput, { passive: true, capture: true });
+              pageWin.addEventListener('wheel', markInput, { passive: true, capture: true });
 
               const wrappedZ5b = function (cb) {
                 const now = perf.now();
-                const inHeavyStream = now < heavyUntil && now - lastInputTs > 220;
+                const inHeavyStream = now < heavyUntil;
                 const wrappedCb = () => {
                   const t0 = perf.now();
                   try {
@@ -2383,10 +2402,11 @@
                     if (lastCostMs >= 24) heavyUntil = perf.now() + 2000;
                   }
                 };
-                if (!inHeavyStream) {
+                if (!inHeavyStream || lastCostMs < 24) {
                   return origZ5b(wrappedCb);
                 }
-                const delay = Math.min(240, Math.max(60, Math.round(lastCostMs * 1.5)));
+                const inputBoost = now - lastInputTs <= 220 ? 120 : 0;
+                const delay = Math.min(280, Math.max(60, Math.round(lastCostMs * 1.5), inputBoost));
                 let fired = false;
                 const tid = pageWin.setTimeout(() => {
                   if (fired) return;
@@ -2406,6 +2426,7 @@
                 if (ns[key] === wrappedZ5b) ns[key] = origZ5b;
                 pageWin.removeEventListener('pointerdown', markInput, { capture: true });
                 pageWin.removeEventListener('keydown', markInput, { capture: true });
+                pageWin.removeEventListener('wheel', markInput, { capture: true });
               });
             }
           }
@@ -2592,7 +2613,10 @@
           content-visibility: auto;
           contain-intrinsic-size: auto 24px;
         }
-        deep-research-immersive-panel {
+        deep-research-immersive-panel,
+        immersive-panel,
+        code-immersive-panel,
+        genui-sandbox {
           contain: layout style !important;
         }
         deep-research-source-lists,
@@ -2722,7 +2746,8 @@
       for (const img of turn.querySelectorAll('model-response img:not(.katex-svg):not([data-gem-img-checked="1"])')) {
         if (img.complete) {
           centerImageElement(img);
-        } else {
+        } else if (img.dataset.gemImgBound !== '1') {
+          img.dataset.gemImgBound = '1';
           img.addEventListener('load', () => centerImageElement(img), { once: true });
         }
       }

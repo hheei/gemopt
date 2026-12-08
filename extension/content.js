@@ -87,6 +87,11 @@
         }
         ${sel}.${FOLD_CLASS} > * {
           display: none !important;
+        }
+        ${sel}.${FOLD_CLASS} *,
+        .${BLOCK_FOLD_CLASS} * {
+          animation: none !important;
+          transition: none !important;
         }`
       )
       .join('\n');
@@ -1601,7 +1606,10 @@
           content-visibility: auto;
           contain-intrinsic-size: auto 24px;
         }
-        deep-research-immersive-panel {
+        deep-research-immersive-panel,
+        immersive-panel,
+        code-immersive-panel,
+        genui-sandbox {
           contain: layout style !important;
         }
         deep-research-source-lists,
@@ -1731,7 +1739,8 @@
       for (const img of turn.querySelectorAll('model-response img:not(.katex-svg):not([data-gem-img-checked="1"])')) {
         if (img.complete) {
           centerImageElement(img);
-        } else {
+        } else if (img.dataset.gemImgBound !== '1') {
+          img.dataset.gemImgBound = '1';
           img.addEventListener('load', () => centerImageElement(img), { once: true });
         }
       }
