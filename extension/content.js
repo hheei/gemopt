@@ -72,19 +72,27 @@
     }
   }
 
+  const foldSelectors = new Set();
+
   function ensureFoldCss(turnSelector) {
-    ensureStyleTag(
-      FOLD_STYLE_ID,
-      `
-        ${turnSelector}.${FOLD_CLASS} {
+    if (turnSelector) foldSelectors.add(turnSelector);
+    const turnRules = Array.from(foldSelectors)
+      .map(
+        (sel) => `
+        ${sel}.${FOLD_CLASS} {
           box-sizing: border-box !important;
           contain: strict !important;
           overflow: hidden !important;
           flex-shrink: 0 !important;
         }
-        ${turnSelector}.${FOLD_CLASS} > * {
+        ${sel}.${FOLD_CLASS} > * {
           display: none !important;
-        }
+        }`
+      )
+      .join('\n');
+    ensureStyleTag(
+      FOLD_STYLE_ID,
+      `${turnRules}
         .${BLOCK_FOLD_CLASS} {
           box-sizing: border-box !important;
           contain: strict !important;
@@ -508,12 +516,20 @@
     }
 
     function syncNavPosition() {
-      if (!boundScroller || !boundScroller.isConnected) {
+      if (document.fullscreenElement || !boundScroller || !boundScroller.isConnected || currentTurns.length < 2) {
+        bar.style.display = 'none';
+        card.classList.remove('visible');
         applyNavStyles('', '', '', '');
         return;
       }
       const sr = boundScroller.getBoundingClientRect();
-      if (sr.width <= 0 || sr.height <= 0) return;
+      if (sr.width <= 0 || sr.height <= 0) {
+        bar.style.display = 'none';
+        card.classList.remove('visible');
+        applyNavStyles('', '', '', '');
+        return;
+      }
+      bar.style.display = 'flex';
       const winW = document.documentElement.clientWidth || window.innerWidth || sr.right;
       const rightInset = Math.max(0, Math.round(winW - sr.right));
       const sbWidth = Math.max(0, boundScroller.offsetWidth - boundScroller.clientWidth);
@@ -552,7 +568,7 @@
     }
 
     function onWindowResize() {
-      trackNavTransition(300);
+      trackNavTransition(900);
     }
 
     function positionCardAtY(anchorY, fallbackHeight) {
@@ -572,6 +588,7 @@
     }
 
     window.addEventListener('resize', onWindowResize, { passive: true });
+    document.addEventListener('fullscreenchange', onWindowResize, true);
     document.addEventListener('transitionend', onTransitionOrAnimationEnd, true);
 
     function resetHoverVisuals() {
@@ -787,7 +804,6 @@
         }
         syncTheme();
         syncNavPosition();
-        bar.style.display = 'flex';
         if (rows.length !== currentTurns.length) {
           const frag = document.createDocumentFragment();
           rows = currentTurns.map((_, i) => {
@@ -807,6 +823,7 @@
       },
       destroy() {
         window.removeEventListener('resize', onWindowResize);
+        document.removeEventListener('fullscreenchange', onWindowResize, true);
         document.removeEventListener('transitionend', onTransitionOrAnimationEnd, true);
         if (settleRaf) cancelAnimationFrame(settleRaf);
         if (scrollerRo) {
@@ -1284,12 +1301,14 @@
       if (navBar) navBar.update(null, []);
       activeScroller = null;
       lastFoldedCount = -1;
+      lastScrollerWidth = 0;
     }
 
     function attachScroller(scroller) {
       if (!scroller || scroller === activeScroller) return;
       detachScroller();
       activeScroller = scroller;
+      lastScrollerWidth = Math.round(scroller.getBoundingClientRect().width) || 0;
       ensureFoldCss(turnSelector);
       if (onBeforeAttach) onBeforeAttach(scroller);
       if (!enabled) {
@@ -1376,7 +1395,13 @@
     }
 
     let tailTick = 0;
+    let resizeSyncTimer = null;
+    let fullscreenFollowTimer = null;
+    let lastScrollerWidth = 0;
+    const tailPollState = new WeakMap();
+
     const iv = setInterval(() => {
+      if (document.hidden) return;
       if (!activeScroller || !activeScroller.isConnected) {
         syncScroller();
         return;
@@ -1405,7 +1430,12 @@
           return;
         }
         for (let i = tailStart; i < turns.length; i++) {
-          onUnfold(turns[i]);
+          const t = turns[i];
+          const md = t.querySelector('div.markdown.markdown-main-panel');
+          const sig = `${md ? md.childElementCount : t.childElementCount}:${t.querySelectorAll('img:not(.katex-svg):not([data-gem-img-checked="1"])').length}`;
+          if (tailPollState.get(t) === sig) continue;
+          tailPollState.set(t, sig);
+          onUnfold(t);
         }
       }
     }, 900);
@@ -1445,17 +1475,47 @@
     }
 
     function onViewportOrFocusChange() {
-      if (enabled && activeScroller) {
-        syncWindowImmediate(activeScroller);
-        if (navBar) navBar.update(activeScroller, getTurns(activeScroller));
+      if (!enabled || !activeScroller) return;
+      const curW = Math.round(activeScroller.getBoundingClientRect().width);
+      if (curW > 0 && lastScrollerWidth > 0 && Math.abs(curW - lastScrollerWidth) > 32) {
+        maxViewportHeight = window.innerHeight || 0;
+        // Reflow unfolded-turn folded blocks whose height was cached at the previous width.
+        for (const b of Array.from(foldedBlocks)) {
+          if (b.isConnected && !b.closest(`.${FOLD_CLASS}`)) {
+            unfoldBlock(b);
+          }
+        }
       }
+      if (curW > 0) lastScrollerWidth = curW;
+      syncWindowImmediate(activeScroller);
+      if (navBar) navBar.update(activeScroller, getTurns(activeScroller));
+    }
+
+    function scheduleViewportSync() {
+      clearTimeout(resizeSyncTimer);
+      resizeSyncTimer = setTimeout(() => {
+        resizeSyncTimer = null;
+        onViewportOrFocusChange();
+      }, 180);
+    }
+
+    function onFullscreenChange() {
+      maxViewportHeight = window.innerHeight || 0;
+      onViewportOrFocusChange();
+      clearTimeout(fullscreenFollowTimer);
+      fullscreenFollowTimer = setTimeout(() => {
+        fullscreenFollowTimer = null;
+        onViewportOrFocusChange();
+      }, 550);
     }
 
     window.addEventListener('popstate', scheduleSync);
     window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    document.addEventListener('fullscreenchange', onFullscreenChange, true);
     document.addEventListener('focusout', onViewportOrFocusChange, true);
     if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', onViewportOrFocusChange);
+      window.visualViewport.addEventListener('resize', scheduleViewportSync);
     }
 
     let onRuntimeMessage = null;
@@ -1478,11 +1538,15 @@
       clearInterval(iv);
       clearTimeout(routeTimer);
       clearTimeout(badgeTimer);
+      clearTimeout(resizeSyncTimer);
+      clearTimeout(fullscreenFollowTimer);
       window.removeEventListener('popstate', scheduleSync);
       window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('resize', scheduleViewportSync);
+      document.removeEventListener('fullscreenchange', onFullscreenChange, true);
       document.removeEventListener('focusout', onViewportOrFocusChange, true);
       if (window.visualViewport) {
-        window.visualViewport.removeEventListener('resize', onViewportOrFocusChange);
+        window.visualViewport.removeEventListener('resize', scheduleViewportSync);
       }
       if (onRuntimeMessage && HAS_CHROME_EXT && chrome.runtime.onMessage.removeListener) {
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);
