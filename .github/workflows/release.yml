@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify tag matches manifest version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          MANIFEST_VER="$(node -p "require('./extension/manifest.json').version")"
+          if [ "$TAG_VER" != "$MANIFEST_VER" ]; then
+            echo "Tag v$TAG_VER does not match extension/manifest.json version $MANIFEST_VER" >&2
+            exit 1
+          fi
+      - name: Verify extension and generated userscript are in sync
+        run: npm run check
+      - name: Package Chrome extension zip
+        run: npm run pack
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP_PATH="$(ls dist/gemini-web-optimization-extension-v*.zip | head -n 1)"
+          gh release create "$GITHUB_REF_NAME" \
+            "$ZIP_PATH" \
+            userscript/gemini-web-optimization.user.js \
+            --title "GemOpt $GITHUB_REF_NAME" \
+            --generate-notes

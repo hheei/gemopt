@@ -1,26 +1,26 @@
-# gemini-web-optimization
+# GemOpt — Improve UX and Performance for Gemini Web & NotebookLM
 
-提升 **Google Gemini (`gemini.google.com`)** 與 **NotebookLM (`notebook.google.com`)** 長對話與數學公式的流暢度，減少記憶體佔用，並提供右側快速跳轉導覽條、閱讀寬度最佳化與公式補渲染。
+提升 **Google Gemini (`gemini.google.com`)** 與 **NotebookLM (`notebook.google.com`)** 長對話與數學公式的流暢度與閱讀寫作體驗（非官方擴充功能，與 Google 無關）。
 
 ---
 
 ## 安裝方式
 
-提供兩種方式，任選一種即可：
+提供兩種免費安裝方式（透過 GitHub Releases 與 Raw 連結分發），任選一種即可：
 
 ### 方式一：Chrome 擴充功能（推薦）
 
-1. 下載本專案（Clone 或從 Releases 下載 `.zip` 解壓）
+1. 從 GitHub **Releases** 下載最新版的 `gemini-web-optimization-extension-v*.zip` 並解壓（或直接 Clone 本專案）
 2. 打開 Chrome 網址列前往 `chrome://extensions`
 3. 開啟右上角 **開發人員模式**
-4. 點選 **載入未封裝項目**，選擇資料夾內的 [`extension/`](./extension/)
+4. 點選 **載入未封裝項目**，選擇解壓後的資料夾（或專案內的 [`extension/`](./extension/)）
 
 > 點擊工具列擴充功能圖示可隨時切換開關，圖示徽章會顯示目前已折疊的對話輪數。
 
-### 方式二：油猴腳本（桌面 & iOS Safari Userscripts）
+### 方式二：油猴腳本（支援自動更新，適用桌面 & iOS Safari Userscripts）
 
 1. 確認已安裝 **Violentmonkey / Tampermonkey**（桌面），或 iOS Safari 的 **Userscripts** 等腳本管理器
-2. 點開 [`userscript/gemini-web-optimization.user.js`](./userscript/gemini-web-optimization.user.js) 並點右上角 **Raw**（或於 iOS Userscripts 目錄儲存該檔案）
+2. 點開 [`userscript/gemini-web-optimization.user.js`](./userscript/gemini-web-optimization.user.js) 並點右上角 **Raw**（腳本已內建 `@updateURL` / `@downloadURL`，安裝後會自動檢查更新）
 3. 在彈出的腳本管理器頁面點選 **安裝** 即可
 
 > 手機端觸控裝置支援於右側導覽條**按住上下滑動預覽跳轉**，並於導覽條頂端提供頁內折疊開關。

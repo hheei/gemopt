@@ -16,13 +16,25 @@ function readText(filePath) {
   return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
 }
 
-function buildUserscriptHeader(manifest) {
+function parseGitHubRepo(pkg) {
+  const raw = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url || '';
+  const m = raw.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
+  return m ? m[1] : null;
+}
+
+function buildUserscriptHeader(manifest, pkg) {
+  const repoSlug = parseGitHubRepo(pkg);
+  const rawUrl = repoSlug
+    ? `https://raw.githubusercontent.com/${repoSlug}/main/userscript/gemini-web-optimization.user.js`
+    : null;
   return [
     '// ==UserScript==',
-    '// @name         gemini-web-optimization',
+    `// @name         ${manifest.short_name || manifest.name}`,
     '// @namespace    local.gemini.web.optimization',
     `// @version      ${manifest.version}`,
     `// @description  ${manifest.description}`,
+    ...(repoSlug ? [`// @homepageURL  https://github.com/${repoSlug}`] : []),
+    ...(rawUrl ? [`// @updateURL    ${rawUrl}`, `// @downloadURL  ${rawUrl}`] : []),
     '// @match        https://gemini.google.com/*',
     '// @match        https://notebook.google.com/*',
     '// @inject-into  page',
@@ -49,8 +61,7 @@ function extractStreamBoostFn(streamBoostSource) {
     .join('\n');
 }
 
-function generateUserscript() {
-  const manifest = JSON.parse(readText(path.join(EXT_DIR, 'manifest.json')));
+function generateUserscript(manifest, pkg) {
   const contentSource = readText(path.join(EXT_DIR, 'content.js'));
   const streamBoostSource = readText(path.join(EXT_DIR, 'stream-boost.js'));
 
@@ -58,7 +69,7 @@ function generateUserscript() {
     throw new Error(`Missing "${EMBED_MARKER}" marker in extension/content.js`);
   }
 
-  const header = buildUserscriptHeader(manifest);
+  const header = buildUserscriptHeader(manifest, pkg);
   const embeddedStreamBoost = extractStreamBoostFn(streamBoostSource);
   const body = contentSource.replace(EMBED_MARKER, () => embeddedStreamBoost);
   return `${header}${body.trimEnd()}\n`;
@@ -70,9 +81,20 @@ function checkSyntax(filePath) {
 
 function validateExtension() {
   const manifestPath = path.join(EXT_DIR, 'manifest.json');
+  const pkgPath = path.join(ROOT_DIR, 'package.json');
   const manifest = JSON.parse(readText(manifestPath));
+  const pkg = JSON.parse(readText(pkgPath));
   if (manifest.manifest_version !== 3 || !manifest.version) {
     throw new Error('Invalid MV3 manifest.json');
+  }
+  if (manifest.version !== pkg.version) {
+    throw new Error(`Version mismatch: extension/manifest.json (${manifest.version}) !== package.json (${pkg.version})`);
+  }
+  if (manifest.name.length > 75) {
+    throw new Error(`manifest.json name exceeds 75 chars (${manifest.name.length})`);
+  }
+  if (manifest.description && manifest.description.length > 132) {
+    throw new Error(`manifest.json description exceeds 132 chars (${manifest.description.length})`);
   }
 
   for (const rel of ['background.js', 'content.js', 'stream-boost.js']) {
@@ -91,13 +113,13 @@ function validateExtension() {
     }
   }
 
-  return manifest;
+  return { manifest, pkg };
 }
 
 function run() {
   const args = new Set(process.argv.slice(2));
-  const manifest = validateExtension();
-  const generated = generateUserscript();
+  const { manifest, pkg } = validateExtension();
+  const generated = generateUserscript(manifest, pkg);
 
   if (args.has('--check')) {
     if (!fs.existsSync(USERSCRIPT_PATH)) {

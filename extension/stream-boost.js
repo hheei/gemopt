@@ -1466,6 +1466,7 @@ function installGeminiComposerMarkdown(pageWin) {
     if (!inlineOps.length && !lineOps.length) return;
 
     const prevUserOnly = q.history && q.history.options ? q.history.options.userOnly : undefined;
+    const savedSel = lineOps.length > 0 && typeof q.getSelection === 'function' ? q.getSelection() : null;
     isSyncing = true;
     try {
       if (q.history && q.history.options) q.history.options.userOnly = true;
@@ -1475,7 +1476,11 @@ function installGeminiComposerMarkdown(pageWin) {
       }
       for (let i = 0; i < lineOps.length; i++) {
         const [nlIdx, name, val] = lineOps[i];
-        q.formatLine(nlIdx, 1, name, val, 'silent');
+        q.formatLine(nlIdx, 0, name, val, 'silent');
+      }
+      if (savedSel && typeof q.setSelection === 'function') {
+        const maxIdx = Math.max(0, (typeof q.getLength === 'function' ? q.getLength() : text.length) - 1);
+        q.setSelection(Math.min(savedSel.index, maxIdx), savedSel.length, 'silent');
       }
     } catch {
       // Ignore formatting errors if editor state transitioned concurrently.
@@ -1487,7 +1492,7 @@ function installGeminiComposerMarkdown(pageWin) {
     }
   }
 
-  function scheduleSync(ql, delay = 50) {
+  function scheduleSync(ql, delay = 40) {
     if (isComposing || isSyncing) return;
     if (syncTimer) pageWin.clearTimeout(syncTimer);
     syncTimer = pageWin.setTimeout(() => {
@@ -1496,10 +1501,44 @@ function installGeminiComposerMarkdown(pageWin) {
     }, delay);
   }
 
+  const boundQuills = new Map();
+  function ensureQuillBound(ql) {
+    if (!ql || !ql.isConnected) return;
+    const rich = ql.closest('rich-textarea');
+    const q = rich && rich.__quill;
+    if (!q || typeof q.on !== 'function' || boundQuills.has(q)) return;
+    const onTextChange = (_delta, _oldDelta, source) => {
+      if (source === 'silent' || isSyncing || isComposing) return;
+      scheduleSync(ql, 25);
+    };
+    q.on('text-change', onTextChange);
+    boundQuills.set(q, onTextChange);
+  }
+
   const onInput = (e) => {
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
-    if (ql) scheduleSync(ql, 50);
+    if (ql) {
+      ensureQuillBound(ql);
+      scheduleSync(ql, 40);
+    }
+  };
+  const onFocusIn = (e) => {
+    const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+    const ql = t && t.closest && t.closest('div.ql-editor');
+    if (ql) {
+      ensureQuillBound(ql);
+      scheduleSync(ql, 40);
+    }
+  };
+  const onKeyUp = (e) => {
+    if (e.key !== 'Enter' && e.key !== 'Backspace' && e.key !== 'Delete') return;
+    const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+    const ql = t && t.closest && t.closest('div.ql-editor');
+    if (ql) {
+      ensureQuillBound(ql);
+      scheduleSync(ql, 20);
+    }
   };
   const onCompStart = () => {
     isComposing = true;
@@ -1508,24 +1547,42 @@ function installGeminiComposerMarkdown(pageWin) {
     isComposing = false;
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
-    if (ql) scheduleSync(ql, 30);
+    if (ql) {
+      ensureQuillBound(ql);
+      scheduleSync(ql, 30);
+    }
   };
 
   pageDoc.addEventListener('input', onInput, true);
   pageDoc.addEventListener('paste', onInput, true);
+  pageDoc.addEventListener('focusin', onFocusIn, true);
+  pageDoc.addEventListener('keyup', onKeyUp, true);
   pageDoc.addEventListener('compositionstart', onCompStart, true);
   pageDoc.addEventListener('compositionend', onCompEnd, true);
 
   const initQl = pageDoc.querySelector('div.ql-editor');
-  if (initQl) scheduleSync(initQl, 120);
+  if (initQl) {
+    ensureQuillBound(initQl);
+    scheduleSync(initQl, 120);
+  }
 
   const cleanup = () => {
     if (syncTimer) {
       pageWin.clearTimeout(syncTimer);
       syncTimer = null;
     }
+    for (const [q, handler] of boundQuills) {
+      try {
+        if (typeof q.off === 'function') q.off('text-change', handler);
+      } catch {
+        // Ignore Quill cleanup error.
+      }
+    }
+    boundQuills.clear();
     pageDoc.removeEventListener('input', onInput, true);
     pageDoc.removeEventListener('paste', onInput, true);
+    pageDoc.removeEventListener('focusin', onFocusIn, true);
+    pageDoc.removeEventListener('keyup', onKeyUp, true);
     pageDoc.removeEventListener('compositionstart', onCompStart, true);
     pageDoc.removeEventListener('compositionend', onCompEnd, true);
     if (pageWin.__gemComposerMdCleanup === cleanup) {

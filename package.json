@@ -1,8 +1,9 @@
 {
   "name": "gemini-web-optimization",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "private": true,
-  "description": "Eliminate Gemini O(N^2) streaming freeze & memory bloat, auto-fold off-screen turns & blocks, quick-jump minimap, widen reading area, and fix NotebookLM KaTeX math",
+  "description": "Boost Gemini & NotebookLM speed & UX: stream cache, auto-fold, minimap, KaTeX & Markdown bubbles, composer tools. Unofficial.",
+  "repository": "https://github.com/hheei/gemini-web-optimization",
   "scripts": {
     "build": "node scripts/build-userscript.mjs",
     "check": "node scripts/build-userscript.mjs --check",
