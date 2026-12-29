@@ -22,7 +22,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
+      "matches": ["https://gemini.google.com/*", "https://notebook.google.com/*"],
       "js": ["stream-boost.js"],
       "run_at": "document_start",
       "world": "MAIN"
@@ -34,7 +34,7 @@
     },
     {
       "matches": ["https://notebook.google.com/*"],
-      "js": ["vendor/katex.min.js", "content.js"],
+      "js": ["content.js"],
       "run_at": "document_idle"
     }
   ]

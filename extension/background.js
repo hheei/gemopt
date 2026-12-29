@@ -32,7 +32,12 @@ chrome.action.onClicked.addListener(async (tab) => {
   } catch {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['vendor/katex.min.js', 'content.js'],
+      files: ['stream-boost.js'],
+      world: 'MAIN',
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['content.js'],
     });
     try {
       const res = await chrome.tabs.sendMessage(tab.id, { type: 'STATUS' });

@@ -11,7 +11,6 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const AUTOBOOT_MARKER = '// __GEM_STREAM_BOOST_AUTOBOOT__';
 const EMBED_MARKER = '// __GEM_USERSCRIPT_STREAM_BOOST__';
-const KATEX_VERSION = '0.16.11';
 
 function readText(filePath) {
   return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
@@ -28,7 +27,6 @@ function buildUserscriptHeader(manifest) {
     '// @match        https://notebook.google.com/*',
     '// @inject-into  page',
     '// @run-at       document-idle',
-    `// @require      https://cdn.jsdelivr.net/npm/katex@${KATEX_VERSION}/dist/katex.min.js`,
     '// @grant        GM_registerMenuCommand',
     '// @grant        unsafeWindow',
     '// ==/UserScript==',
@@ -82,7 +80,6 @@ function validateExtension() {
   }
 
   const requiredAssets = [
-    'vendor/katex.min.js',
     'icons/icon16.png',
     'icons/icon48.png',
     'icons/icon128.png',

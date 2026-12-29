@@ -1,3 +1,157 @@
+const GEM_KATEX_TEXT_CMDS = new Set([
+  '\\text', '\\textbf', '\\textit', '\\textrm', '\\textsf', '\\texttt', '\\mbox', '\\hbox',
+]);
+const GEM_KATEX_ACCENT_WRAPPER_CMDS = new Set([
+  '\\hat', '\\bar', '\\tilde', '\\vec', '\\dot', '\\ddot', '\\overline', '\\underline',
+  '\\widehat', '\\widetilde', '\\mathbf', '\\mathrm', '\\mathit', '\\mathcal', '\\boldsymbol', '\\bm',
+]);
+
+function gemReadBraceOrAtom(s, idx) {
+  if (idx >= s.length) return -1;
+  if (s[idx] === '{') {
+    let braceDepth = 0;
+    for (let i = idx; i < s.length; i++) {
+      if (s[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (s[i] === '{') braceDepth++;
+      else if (s[i] === '}' && --braceDepth === 0) return i + 1;
+    }
+    return -1;
+  }
+  if (s[idx] === '\\') {
+    let j = idx + 1;
+    while (j < s.length && /[a-zA-Z]/.test(s[j])) j++;
+    return j > idx + 1 ? j : Math.min(s.length, idx + 2);
+  }
+  return idx + 1;
+}
+
+function gemRepairFailedKatexTex(tex, depth = 0) {
+  if (depth > 24 || typeof tex !== 'string') return tex;
+  let out = '';
+  let i = 0;
+  const n = tex.length;
+
+  function consumeScriptsOnly(baseText, pos) {
+    let cur = baseText;
+    let hasSub = false;
+    let hasSup = false;
+    while (pos < n) {
+      let j = pos;
+      while (j < n && tex[j] === ' ') j++;
+      if (j >= n) break;
+      const c = tex[j];
+      if (c === "'") {
+        let pEnd = j;
+        while (pEnd < n && tex[pEnd] === "'") pEnd++;
+        if (hasSup) cur = '{' + cur + '}';
+        cur += tex.slice(j, pEnd);
+        hasSup = true;
+        pos = pEnd;
+        continue;
+      }
+      if (c === '_' || c === '^') {
+        let k = j + 1;
+        while (k < n && tex[k] === ' ') k++;
+        const argEnd = gemReadBraceOrAtom(tex, k);
+        if (argEnd === -1) break;
+        const argRaw = tex.slice(k, argEnd);
+        const arg =
+          argRaw.startsWith('{') && argRaw.endsWith('}')
+            ? '{' + gemRepairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
+            : argRaw;
+        if (c === '_') {
+          if (hasSub) {
+            cur = '{' + cur + '}';
+            hasSup = false;
+          }
+          cur += '_' + arg;
+          hasSub = true;
+        } else {
+          if (hasSup) {
+            cur = '{' + cur + '}';
+            hasSub = false;
+          }
+          cur += '^' + arg;
+          hasSup = true;
+        }
+        pos = argEnd;
+        continue;
+      }
+      break;
+    }
+    return { text: cur, next: pos };
+  }
+
+  while (i < n) {
+    const ch = tex[i];
+    if (ch === '\\') {
+      const end = gemReadBraceOrAtom(tex, i);
+      const cmd = tex.slice(i, end);
+      if (GEM_KATEX_TEXT_CMDS.has(cmd)) {
+        out += cmd;
+        i = end;
+        while (i < n && tex[i] === ' ') out += tex[i++];
+        if (tex[i] === '{') {
+          const gEnd = gemReadBraceOrAtom(tex, i);
+          if (gEnd !== -1) {
+            out += tex.slice(i, gEnd);
+            i = gEnd;
+          }
+        }
+        continue;
+      }
+      if (GEM_KATEX_ACCENT_WRAPPER_CMDS.has(cmd)) {
+        let k = end;
+        while (k < n && tex[k] === ' ') k++;
+        const argEnd = gemReadBraceOrAtom(tex, k);
+        if (argEnd !== -1) {
+          const argRaw = tex.slice(k, argEnd);
+          const arg =
+            argRaw.startsWith('{') && argRaw.endsWith('}')
+              ? '{' + gemRepairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
+              : argRaw;
+          const spacer = argRaw.startsWith('{') ? '' : ' ';
+          const res = consumeScriptsOnly(cmd + spacer + arg, argEnd);
+          out += res.text;
+          i = res.next;
+          continue;
+        }
+      }
+      if (/^\\[a-zA-Z]+$/.test(cmd)) {
+        const res = consumeScriptsOnly(cmd, end);
+        out += res.text;
+        i = res.next;
+        continue;
+      }
+      out += cmd;
+      i = end;
+      continue;
+    }
+    if (/[A-Za-z0-9)\]]/.test(ch)) {
+      const res = consumeScriptsOnly(ch, i + 1);
+      out += res.text;
+      i = res.next;
+      continue;
+    }
+    if (ch === '{') {
+      const gEnd = gemReadBraceOrAtom(tex, i);
+      if (gEnd !== -1) {
+        const inner = gemRepairFailedKatexTex(tex.slice(i + 1, gEnd - 1), depth + 1);
+        const res = consumeScriptsOnly('{' + inner + '}', gEnd);
+        out += res.text;
+        i = res.next;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function installGeminiStreamOptimizer(pageWin) {
   if (!pageWin || typeof pageWin !== 'object') return null;
   if (typeof pageWin.__gemStreamBoostCleanup === 'function') {
@@ -84,174 +238,25 @@ function installGeminiStreamOptimizer(pageWin) {
       if (full) katexCache.clear();
     });
 
-    const TEXT_CMDS = new Set([
-      '\\text', '\\textbf', '\\textit', '\\textrm', '\\textsf', '\\texttt', '\\mbox', '\\hbox',
-    ]);
-    const ACCENT_WRAPPER_CMDS = new Set([
-      '\\hat', '\\bar', '\\tilde', '\\vec', '\\dot', '\\ddot', '\\overline', '\\underline',
-      '\\widehat', '\\widetilde', '\\mathbf', '\\mathrm', '\\mathit', '\\mathcal', '\\boldsymbol', '\\bm',
-    ]);
-
-    function readBraceOrAtom(s, idx) {
-      if (idx >= s.length) return -1;
-      if (s[idx] === '{') {
-        let braceDepth = 0;
-        for (let i = idx; i < s.length; i++) {
-          if (s[i] === '\\') {
-            i++;
-            continue;
-          }
-          if (s[i] === '{') braceDepth++;
-          else if (s[i] === '}' && --braceDepth === 0) return i + 1;
-        }
-        return -1;
-      }
-      if (s[idx] === '\\') {
-        let j = idx + 1;
-        while (j < s.length && /[a-zA-Z]/.test(s[j])) j++;
-        return j > idx + 1 ? j : Math.min(s.length, idx + 2);
-      }
-      return idx + 1;
-    }
-
-    function repairFailedKatexTex(tex, depth = 0) {
-      if (depth > 24 || typeof tex !== 'string') return tex;
-      let out = '';
-      let i = 0;
-      const n = tex.length;
-
-      function consumeScriptsOnly(baseText, pos) {
-        let cur = baseText;
-        let hasSub = false;
-        let hasSup = false;
-        while (pos < n) {
-          let j = pos;
-          while (j < n && tex[j] === ' ') j++;
-          if (j >= n) break;
-          const c = tex[j];
-          if (c === "'") {
-            let pEnd = j;
-            while (pEnd < n && tex[pEnd] === "'") pEnd++;
-            if (hasSup) cur = '{' + cur + '}';
-            cur += tex.slice(j, pEnd);
-            hasSup = true;
-            pos = pEnd;
-            continue;
-          }
-          if (c === '_' || c === '^') {
-            let k = j + 1;
-            while (k < n && tex[k] === ' ') k++;
-            const argEnd = readBraceOrAtom(tex, k);
-            if (argEnd === -1) break;
-            const argRaw = tex.slice(k, argEnd);
-            const arg =
-              argRaw.startsWith('{') && argRaw.endsWith('}')
-                ? '{' + repairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
-                : argRaw;
-            if (c === '_') {
-              if (hasSub) {
-                cur = '{' + cur + '}';
-                hasSup = false;
-              }
-              cur += '_' + arg;
-              hasSub = true;
-            } else {
-              if (hasSup) {
-                cur = '{' + cur + '}';
-                hasSub = false;
-              }
-              cur += '^' + arg;
-              hasSup = true;
-            }
-            pos = argEnd;
-            continue;
-          }
-          break;
-        }
-        return { text: cur, next: pos };
-      }
-
-      while (i < n) {
-        const ch = tex[i];
-        if (ch === '\\') {
-          const end = readBraceOrAtom(tex, i);
-          const cmd = tex.slice(i, end);
-          if (TEXT_CMDS.has(cmd)) {
-            out += cmd;
-            i = end;
-            while (i < n && tex[i] === ' ') out += tex[i++];
-            if (tex[i] === '{') {
-              const gEnd = readBraceOrAtom(tex, i);
-              if (gEnd !== -1) {
-                out += tex.slice(i, gEnd);
-                i = gEnd;
-              }
-            }
-            continue;
-          }
-          if (ACCENT_WRAPPER_CMDS.has(cmd)) {
-            let k = end;
-            while (k < n && tex[k] === ' ') k++;
-            const argEnd = readBraceOrAtom(tex, k);
-            if (argEnd !== -1) {
-              const argRaw = tex.slice(k, argEnd);
-              const arg =
-                argRaw.startsWith('{') && argRaw.endsWith('}')
-                  ? '{' + repairFailedKatexTex(argRaw.slice(1, -1), depth + 1) + '}'
-                  : argRaw;
-              const spacer = argRaw.startsWith('{') ? '' : ' ';
-              const res = consumeScriptsOnly(cmd + spacer + arg, argEnd);
-              out += res.text;
-              i = res.next;
-              continue;
-            }
-          }
-          if (/^\\[a-zA-Z]+$/.test(cmd)) {
-            const res = consumeScriptsOnly(cmd, end);
-            out += res.text;
-            i = res.next;
-            continue;
-          }
-          out += cmd;
-          i = end;
-          continue;
-        }
-        if (/[A-Za-z0-9)\]]/.test(ch)) {
-          const res = consumeScriptsOnly(ch, i + 1);
-          out += res.text;
-          i = res.next;
-          continue;
-        }
-        if (ch === '{') {
-          const gEnd = readBraceOrAtom(tex, i);
-          if (gEnd !== -1) {
-            const inner = repairFailedKatexTex(tex.slice(i + 1, gEnd - 1), depth + 1);
-            const res = consumeScriptsOnly('{' + inner + '}', gEnd);
-            out += res.text;
-            i = res.next;
-            continue;
-          }
-        }
-        out += ch;
-        i++;
-      }
-      return out;
-    }
-
     function markTaggedInElement(root) {
       if (!root || typeof root.getElementsByClassName !== 'function') return;
-      const tags = root.getElementsByClassName('tag');
-      for (let i = 0; i < tags.length; i++) {
-        const htmlEl = tags[i].parentElement;
-        if (!htmlEl || !htmlEl.classList.contains('katex-html')) continue;
-        const kd = htmlEl.parentElement && htmlEl.parentElement.parentElement;
-        if (!kd || !kd.classList.contains('katex-display')) continue;
-        if (!kd.classList.contains('__gem-katex-tag')) {
-          kd.classList.add('__gem-katex-tag');
-          for (let c = htmlEl.firstElementChild; c; c = c.nextElementSibling) {
-            if (c.classList.contains('mspace') && c.classList.contains('newline')) {
-              kd.classList.add('__gem-katex-newline');
-              break;
+      for (const cls of ['katex-tag', 'tag']) {
+        const tags = root.getElementsByClassName(cls);
+        for (let i = 0; i < tags.length; i++) {
+          const htmlEl = tags[i].parentElement;
+          if (!htmlEl || !htmlEl.classList.contains('katex-html')) continue;
+          const kd = htmlEl.parentElement && htmlEl.parentElement.parentElement;
+          if (!kd || !kd.classList.contains('katex-display')) continue;
+          if (!kd.classList.contains('__gem-katex-tag')) {
+            kd.classList.add('__gem-katex-tag');
+            for (let c = htmlEl.firstElementChild; c; c = c.nextElementSibling) {
+              if (
+                c.classList.contains('mspace') &&
+                (c.classList.contains('katex-newline') || c.classList.contains('newline'))
+              ) {
+                kd.classList.add('__gem-katex-newline');
+                break;
+              }
             }
           }
         }
@@ -265,7 +270,7 @@ function installGeminiStreamOptimizer(pageWin) {
         markTaggedInElement(el);
         return ret;
       }
-      const repaired = repairFailedKatexTex(tex);
+      const repaired = gemRepairFailedKatexTex(tex);
       if (!repaired || repaired === tex) return ret;
       const probe = pageDoc.createElement(el.tagName || 'span');
       try {
@@ -991,9 +996,74 @@ function installGeminiStreamOptimizer(pageWin) {
   return cleanup;
 }
 
+function installNotebookMathBridge(pageWin) {
+  if (!pageWin || typeof pageWin !== 'object') return null;
+  if (typeof pageWin.__gemNbMathBridgeCleanup === 'function') {
+    try {
+      pageWin.__gemNbMathBridgeCleanup();
+    } catch {
+      // Ignore stale cleanup error.
+    }
+  }
+
+  const pageDoc = pageWin.document || document;
+
+  function renderIntoTarget(target, tex, displayMode) {
+    const katexObj = pageWin.katex;
+    if (!katexObj || typeof katexObj.render !== 'function') return false;
+    const opts = { displayMode, throwOnError: false, output: 'html' };
+    try {
+      katexObj.render(tex, target, opts);
+    } catch {
+      target.textContent = '';
+    }
+    if (!target.childNodes.length || (target.querySelector && target.querySelector('.katex-error'))) {
+      const repaired = gemRepairFailedKatexTex(tex);
+      if (repaired && repaired !== tex) {
+        const probe = pageDoc.createElement(target.tagName || 'span');
+        try {
+          katexObj.render(repaired, probe, opts);
+        } catch {
+          return true;
+        }
+        if (probe.childNodes.length > 0 && (!probe.querySelector || !probe.querySelector('.katex-error'))) {
+          target.textContent = '';
+          while (probe.firstChild) target.appendChild(probe.firstChild);
+        }
+      }
+    }
+    return true;
+  }
+
+  function onRenderNotebookMath(ev) {
+    const target = ev && ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    const tex = target.getAttribute('data-math');
+    if (tex === null) return;
+    const displayMode = target.getAttribute('data-math-block') === 'true';
+    if (renderIntoTarget(target, tex, displayMode)) {
+      target.dataset.gemNbRendered = '1';
+    }
+  }
+
+  pageDoc.addEventListener('__gem-nb-render-math', onRenderNotebookMath, true);
+  const cleanup = () => {
+    pageDoc.removeEventListener('__gem-nb-render-math', onRenderNotebookMath, true);
+    if (pageWin.__gemNbMathBridgeCleanup === cleanup) {
+      delete pageWin.__gemNbMathBridgeCleanup;
+    }
+  };
+  pageWin.__gemNbMathBridgeCleanup = cleanup;
+  return cleanup;
+}
+
 // __GEM_STREAM_BOOST_AUTOBOOT__
-if (typeof window !== 'undefined' && window.location && window.location.hostname === 'gemini.google.com') {
-  if (document.documentElement.dataset.gemStreamBoost !== '0') {
-    installGeminiStreamOptimizer(window);
+if (typeof window !== 'undefined' && window.location) {
+  if (window.location.hostname === 'gemini.google.com') {
+    if (document.documentElement.dataset.gemStreamBoost !== '0') {
+      installGeminiStreamOptimizer(window);
+    }
+  } else if (window.location.hostname === 'notebook.google.com') {
+    installNotebookMathBridge(window);
   }
 }
