@@ -35,6 +35,8 @@
     virtualizeNotebook: true,
     // 選取公式部分內容並複製時，僅複製所選子區段（防止 Gemini 強制整條複製並清除 KaTeX 隱藏字元與異常換行）
     fixPartialFormulaCopy: true,
+    // 自動渲染使用者對話氣泡內的 LaTeX 與 Markdown 語法（不影響原始編輯與複製）
+    renderUserBubbleMarkdown: true,
   };
   // ============================
 
@@ -214,13 +216,653 @@
     }
   }
 
+  const USER_MD_CSS = `
+    .__gem-user-md-active > :not(.__gem-user-md):not(.cdk-visually-hidden) {
+      display: none !important;
+    }
+    .__gem-user-md {
+      font: inherit;
+      color: inherit;
+      line-height: inherit;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+    .__gem-user-md > :first-child { margin-top: 0 !important; }
+    .__gem-user-md > :last-child { margin-bottom: 0 !important; }
+    .__gem-user-md p { margin: 0 0 0.55em 0; }
+    .__gem-user-md h1,
+    .__gem-user-md h2,
+    .__gem-user-md h3,
+    .__gem-user-md h4,
+    .__gem-user-md h5,
+    .__gem-user-md h6 {
+      margin: 0.75em 0 0.35em 0;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    .__gem-user-md h1 { font-size: 1.32em; }
+    .__gem-user-md h2 { font-size: 1.18em; }
+    .__gem-user-md h3 { font-size: 1.08em; }
+    .__gem-user-md h4,
+    .__gem-user-md h5,
+    .__gem-user-md h6 { font-size: 1em; }
+    .__gem-user-md ul,
+    .__gem-user-md ol {
+      margin: 0.35em 0 0.55em 0;
+      padding-inline-start: 1.45em;
+    }
+    .__gem-user-md li { margin: 0.18em 0; }
+    .__gem-user-md blockquote {
+      margin: 0.45em 0;
+      padding: 0.15em 0 0.15em 0.85em;
+      border-inline-start: 3px solid currentColor;
+      opacity: 0.86;
+    }
+    .__gem-user-md code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Google Sans Code", monospace;
+      font-size: 0.88em;
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+      background: rgba(128, 128, 128, 0.16);
+    }
+    .__gem-user-md pre {
+      margin: 0.5em 0;
+      padding: 0.65em 0.85em;
+      border-radius: 8px;
+      background: rgba(128, 128, 128, 0.14);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .__gem-user-md pre code {
+      background: transparent;
+      padding: 0;
+      font-size: 0.86em;
+      white-space: pre;
+    }
+    .__gem-user-md hr {
+      border: 0;
+      border-top: 1px solid rgba(128, 128, 128, 0.35);
+      margin: 0.65em 0;
+    }
+    .__gem-user-md table {
+      border-collapse: collapse;
+      margin: 0.5em 0;
+      max-width: 100%;
+      display: block;
+      overflow-x: auto;
+      font-size: 0.94em;
+    }
+    .__gem-user-md th,
+    .__gem-user-md td {
+      border: 1px solid rgba(128, 128, 128, 0.32);
+      padding: 0.35em 0.65em;
+      text-align: left;
+    }
+    .__gem-user-md th {
+      font-weight: 600;
+      background: rgba(128, 128, 128, 0.12);
+    }
+    .__gem-user-md a {
+      color: inherit;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .__gem-user-md div.math-block,
+    .__gem-user-md bdi.math-element.display-math {
+      display: block !important;
+      margin: 0.45em 0 !important;
+      padding: 4px 0 !important;
+      max-width: 100% !important;
+      overflow-x: auto !important;
+      overflow-y: hidden !important;
+      text-align: center !important;
+    }
+  `;
+
+  function hashString32(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${str.length}:${(h >>> 0).toString(36)}`;
+  }
+
+  function findClosingInlineDollar(str, openIdx) {
+    const n = str.length;
+    if (openIdx + 1 >= n) return -1;
+    const nextCh = str[openIdx + 1];
+    if (nextCh === '$' || nextCh === ' ' || nextCh === '\t' || nextCh === '\n' || nextCh === '\r') return -1;
+    for (let i = openIdx + 1; i < n; i++) {
+      const ch = str[i];
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '\n' && str[i + 1] === '\n') return -1;
+      if (ch === '$') {
+        if (str[i + 1] === '$') return -1;
+        const prevCh = str[i - 1];
+        if (prevCh === ' ' || prevCh === '\t' || prevCh === '\n' || prevCh === '\r') continue;
+        const afterCh = str[i + 1];
+        if (afterCh && afterCh >= '0' && afterCh <= '9') continue;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function findDisplayMathEnd(str, openIdx, closeTok) {
+    const n = str.length;
+    const closeLen = closeTok.length;
+    for (let i = openIdx + 2; i <= n - closeLen; i++) {
+      if (str[i] === '\\' && closeTok === '$$') {
+        i++;
+        continue;
+      }
+      if (str.startsWith(closeTok, i)) {
+        if (closeTok === '\\]' && i > 0 && str[i - 1] === '\\') continue;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function hasInlineMathSyntax(str) {
+    const n = str.length;
+    for (let i = 0; i < n; i++) {
+      const ch = str[i];
+      if (ch === '\\') {
+        if (str[i + 1] === '(') {
+          const end = str.indexOf('\\)', i + 2);
+          if (end !== -1 && str.slice(i + 2, end).trim()) return true;
+        } else if (str[i + 1] === '[') {
+          const end = findDisplayMathEnd(str, i, '\\]');
+          if (end !== -1 && str.slice(i + 2, end).trim()) return true;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '$') {
+        if (str[i + 1] === '$') {
+          const end = findDisplayMathEnd(str, i, '$$');
+          if (end !== -1 && str.slice(i + 2, end).trim()) return true;
+          i++;
+          continue;
+        }
+        const end = findClosingInlineDollar(str, i);
+        if (end !== -1 && str.slice(i + 1, end).trim()) return true;
+      }
+    }
+    return false;
+  }
+
+  function hasRichUserSyntax(text) {
+    if (!text) return false;
+    if (hasInlineMathSyntax(text)) return true;
+    if (/(?:^|\n)[ \t]*```/.test(text) && text.indexOf('```') !== text.lastIndexOf('```')) return true;
+    if (/`[^`\n]+`/.test(text)) return true;
+    if (/(?:^|\n)[ \t]*#{1,6}[ \t]+\S/.test(text)) return true;
+    if (/(?:^|\n)[ \t]*>[ \t]+\S/.test(text)) return true;
+    if (/(?:^|\n)[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)\S/.test(text)) return true;
+    if (/(?:^|\n)[ \t]*(?:---+|\*\*\*+|___+)[ \t]*(?:\n|$)/.test(text)) return true;
+    if (/\*\*[^*\s][^*\n]*?\*\*|~~[^~\s][^~\n]*?~~|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/.test(text)) return true;
+    if (/(?:^|\n)[ \t]*\|.+\|[ \t]*\n[ \t]*\|[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)/.test(text)) {
+      return true;
+    }
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (text[i] === '*' && text[i + 1] !== '*' && text[i + 1] && !/\s/.test(text[i + 1])) {
+        for (let j = i + 2; j < text.length; j++) {
+          if (text[j] === '\n') break;
+          if (text[j] === '\\') {
+            j++;
+            continue;
+          }
+          if (text[j] === '*' && text[j + 1] !== '*' && !/\s/.test(text[j - 1])) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function buildUserMarkdownFragment(rawText, { createMathNode, chips = [] }) {
+    const frag = document.createDocumentFragment();
+    const text = rawText.replace(/\r\n?/g, '\n');
+
+    function appendInline(parent, str, depth = 0) {
+      if (!str) return;
+      if (depth > 8) {
+        parent.appendChild(document.createTextNode(str));
+        return;
+      }
+      const n = str.length;
+      let buf = '';
+      const flush = () => {
+        if (buf) {
+          parent.appendChild(document.createTextNode(buf));
+          buf = '';
+        }
+      };
+
+      let i = 0;
+      while (i < n) {
+        const ch = str[i];
+
+        if (ch === '\uE000' && str.startsWith('\uE000GEMCHIP', i)) {
+          const endChip = str.indexOf('\uE001', i + 8);
+          if (endChip !== -1) {
+            const idx = Number(str.slice(i + 8, endChip));
+            if (chips[idx]) {
+              flush();
+              parent.appendChild(chips[idx].cloneNode(true));
+              i = endChip + 1;
+              continue;
+            }
+          }
+        }
+
+        if (ch === '\\') {
+          if (str[i + 1] === '(') {
+            const closeIdx = str.indexOf('\\)', i + 2);
+            if (closeIdx !== -1) {
+              const tex = str.slice(i + 2, closeIdx).trim();
+              if (tex) {
+                flush();
+                parent.appendChild(createMathNode(tex, false));
+                i = closeIdx + 2;
+                continue;
+              }
+            }
+          }
+          if (str[i + 1] === '$' || str[i + 1] === '*' || str[i + 1] === '`' || str[i + 1] === '~') {
+            buf += str[i + 1];
+            i += 2;
+            continue;
+          }
+          buf += ch;
+          i++;
+          continue;
+        }
+
+        if (ch === '`') {
+          let tickCount = 1;
+          while (str[i + tickCount] === '`') tickCount++;
+          const delim = '`'.repeat(tickCount);
+          const closeIdx = str.indexOf(delim, i + tickCount);
+          const nlIdx = str.indexOf('\n', i + tickCount);
+          if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+            flush();
+            const code = document.createElement('code');
+            code.textContent = str.slice(i + tickCount, closeIdx);
+            parent.appendChild(code);
+            i = closeIdx + tickCount;
+            continue;
+          }
+          buf += delim;
+          i += tickCount;
+          continue;
+        }
+
+        if (ch === '$' && str[i + 1] !== '$') {
+          const closeIdx = findClosingInlineDollar(str, i);
+          if (closeIdx !== -1) {
+            const tex = str.slice(i + 1, closeIdx).trim();
+            if (tex) {
+              flush();
+              parent.appendChild(createMathNode(tex, false));
+              i = closeIdx + 1;
+              continue;
+            }
+          }
+          buf += ch;
+          i++;
+          continue;
+        }
+
+        if (ch === '[') {
+          const closeBracket = str.indexOf(']', i + 1);
+          if (closeBracket !== -1 && str[closeBracket + 1] === '(') {
+            const closeParen = str.indexOf(')', closeBracket + 2);
+            if (closeParen !== -1) {
+              const url = str.slice(closeBracket + 2, closeParen).trim();
+              if (/^https?:\/\/\S+$/.test(url)) {
+                flush();
+                const a = document.createElement('a');
+                a.href = url;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                appendInline(a, str.slice(i + 1, closeBracket), depth + 1);
+                parent.appendChild(a);
+                i = closeParen + 1;
+                continue;
+              }
+            }
+          }
+        }
+
+        if (ch === '*' && str[i + 1] === '*') {
+          const closeIdx = str.indexOf('**', i + 2);
+          if (closeIdx !== -1 && closeIdx > i + 2 && !/\s/.test(str[i + 2]) && !/\s/.test(str[closeIdx - 1])) {
+            flush();
+            const strong = document.createElement('strong');
+            appendInline(strong, str.slice(i + 2, closeIdx), depth + 1);
+            parent.appendChild(strong);
+            i = closeIdx + 2;
+            continue;
+          }
+        }
+
+        if (ch === '~' && str[i + 1] === '~') {
+          const closeIdx = str.indexOf('~~', i + 2);
+          if (closeIdx !== -1 && closeIdx > i + 2 && !/\s/.test(str[i + 2]) && !/\s/.test(str[closeIdx - 1])) {
+            flush();
+            const del = document.createElement('del');
+            appendInline(del, str.slice(i + 2, closeIdx), depth + 1);
+            parent.appendChild(del);
+            i = closeIdx + 2;
+            continue;
+          }
+        }
+
+        if (ch === '*' && str[i + 1] !== '*' && str[i + 1] && !/\s/.test(str[i + 1])) {
+          let closeIdx = -1;
+          for (let j = i + 2; j < n; j++) {
+            if (str[j] === '\\') {
+              j++;
+              continue;
+            }
+            if (str[j] === '*' && str[j + 1] !== '*' && !/\s/.test(str[j - 1])) {
+              closeIdx = j;
+              break;
+            }
+          }
+          if (closeIdx !== -1) {
+            flush();
+            const em = document.createElement('em');
+            appendInline(em, str.slice(i + 1, closeIdx), depth + 1);
+            parent.appendChild(em);
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+
+        buf += ch;
+        i++;
+      }
+      flush();
+    }
+
+    function appendParagraphWithDisplayMath(container, blockStr) {
+      const n = blockStr.length;
+      let i = 0;
+      let textSeg = '';
+      const flushTextSeg = () => {
+        const trimmed = textSeg.replace(/^\n+|\n+$/g, '');
+        textSeg = '';
+        if (!trimmed) return;
+        const p = document.createElement('p');
+        const subLines = trimmed.split('\n');
+        for (let k = 0; k < subLines.length; k++) {
+          if (k > 0) p.appendChild(document.createElement('br'));
+          appendInline(p, subLines[k]);
+        }
+        container.appendChild(p);
+      };
+
+      while (i < n) {
+        const ch = blockStr[i];
+        if (ch === '`') {
+          let tickCount = 1;
+          while (blockStr[i + tickCount] === '`') tickCount++;
+          const delim = '`'.repeat(tickCount);
+          const closeIdx = blockStr.indexOf(delim, i + tickCount);
+          if (closeIdx !== -1) {
+            textSeg += blockStr.slice(i, closeIdx + tickCount);
+            i = closeIdx + tickCount;
+            continue;
+          }
+        }
+        if (ch === '$' && blockStr[i + 1] === '$' && (i === 0 || blockStr[i - 1] !== '\\')) {
+          const closeIdx = findDisplayMathEnd(blockStr, i, '$$');
+          if (closeIdx !== -1) {
+            const tex = blockStr.slice(i + 2, closeIdx).trim();
+            if (tex) {
+              flushTextSeg();
+              container.appendChild(createMathNode(tex, true));
+              i = closeIdx + 2;
+              continue;
+            }
+          }
+        }
+        if (ch === '\\' && blockStr[i + 1] === '[' && (i === 0 || blockStr[i - 1] !== '\\')) {
+          const closeIdx = findDisplayMathEnd(blockStr, i, '\\]');
+          if (closeIdx !== -1) {
+            const tex = blockStr.slice(i + 2, closeIdx).trim();
+            if (tex) {
+              flushTextSeg();
+              container.appendChild(createMathNode(tex, true));
+              i = closeIdx + 2;
+              continue;
+            }
+          }
+        }
+        textSeg += ch;
+        i++;
+      }
+      flushTextSeg();
+    }
+
+    function splitTableRow(line) {
+      let s = line.trim();
+      if (s.startsWith('|')) s = s.slice(1);
+      if (s.endsWith('|')) s = s.slice(0, -1);
+      return s.split('|').map((cell) => cell.trim());
+    }
+
+    function isTableSeparator(line) {
+      const s = line.trim();
+      return /^\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?$/.test(s);
+    }
+
+    const lines = text.split('\n');
+    let idx = 0;
+
+    while (idx < lines.length) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        idx++;
+        continue;
+      }
+
+      // Fenced code block
+      const fenceMatch = line.match(/^[ \t]*(```+)([^\n]*)$/);
+      if (fenceMatch) {
+        const fence = fenceMatch[1];
+        const codeLines = [];
+        idx++;
+        while (idx < lines.length && !lines[idx].trim().startsWith(fence)) {
+          codeLines.push(lines[idx]);
+          idx++;
+        }
+        if (idx < lines.length) idx++;
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        code.textContent = codeLines.join('\n');
+        pre.appendChild(code);
+        frag.appendChild(pre);
+        continue;
+      }
+
+      // Multi-line display math block opening on its own line
+      if (trimmed === '$$' || trimmed === '\\[') {
+        const closeTok = trimmed === '$$' ? '$$' : '\\]';
+        let endIdx = -1;
+        for (let j = idx + 1; j < lines.length; j++) {
+          if (lines[j].trim() === closeTok) {
+            endIdx = j;
+            break;
+          }
+        }
+        if (endIdx !== -1) {
+          const tex = lines.slice(idx + 1, endIdx).join('\n').trim();
+          if (tex) frag.appendChild(createMathNode(tex, true));
+          idx = endIdx + 1;
+          continue;
+        }
+      }
+
+      // Heading
+      const hMatch = line.match(/^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*$/);
+      if (hMatch) {
+        const h = document.createElement(`h${hMatch[1].length}`);
+        appendInline(h, hMatch[2]);
+        frag.appendChild(h);
+        idx++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/.test(line)) {
+        frag.appendChild(document.createElement('hr'));
+        idx++;
+        continue;
+      }
+
+      // Blockquote
+      if (/^[ \t]*>[ \t]?/.test(line)) {
+        const qLines = [];
+        while (idx < lines.length && /^[ \t]*>[ \t]?/.test(lines[idx])) {
+          qLines.push(lines[idx].replace(/^[ \t]*>[ \t]?/, ''));
+          idx++;
+        }
+        const bq = document.createElement('blockquote');
+        bq.appendChild(buildUserMarkdownFragment(qLines.join('\n'), { createMathNode, chips }));
+        frag.appendChild(bq);
+        continue;
+      }
+
+      // Pipe table
+      if (line.includes('|') && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) {
+        const headers = splitTableRow(line);
+        idx += 2;
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const trHead = document.createElement('tr');
+        for (const hCell of headers) {
+          const th = document.createElement('th');
+          appendInline(th, hCell);
+          trHead.appendChild(th);
+        }
+        thead.appendChild(trHead);
+        table.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        while (idx < lines.length && lines[idx].trim() && lines[idx].includes('|')) {
+          const cells = splitTableRow(lines[idx]);
+          const tr = document.createElement('tr');
+          for (let c = 0; c < Math.max(headers.length, cells.length); c++) {
+            const td = document.createElement('td');
+            appendInline(td, cells[c] || '');
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          idx++;
+        }
+        table.appendChild(tbody);
+        frag.appendChild(table);
+        continue;
+      }
+
+      // Unordered or ordered list
+      const ulMatch = line.match(/^[ \t]*[-*+][ \t]+(.*)$/);
+      const olMatch = line.match(/^[ \t]*(\d+)\.[ \t]+(.*)$/);
+      if (ulMatch || olMatch) {
+        const isOrdered = Boolean(olMatch);
+        const listEl = document.createElement(isOrdered ? 'ol' : 'ul');
+        if (isOrdered && olMatch[1] !== '1') listEl.start = Number(olMatch[1]);
+        const itemRe = isOrdered ? /^[ \t]*\d+\.[ \t]+(.*)$/ : /^[ \t]*[-*+][ \t]+(.*)$/;
+        while (idx < lines.length) {
+          const m = lines[idx].match(itemRe);
+          if (!m) break;
+          const li = document.createElement('li');
+          appendParagraphWithDisplayMath(li, m[1]);
+          if (li.childNodes.length === 1 && li.firstChild.tagName === 'P') {
+            const p = li.firstChild;
+            while (p.firstChild) li.insertBefore(p.firstChild, p);
+            p.remove();
+          }
+          listEl.appendChild(li);
+          idx++;
+        }
+        frag.appendChild(listEl);
+        continue;
+      }
+
+      // Normal paragraph (may span multiple lines until blank line or next block construct;
+      // also keeps multi-line inline $$...$$ / \[...\] together)
+      const pLines = [];
+      let openMathTok = null;
+      while (idx < lines.length) {
+        const cur = lines[idx];
+        const curTrim = cur.trim();
+        if (!openMathTok) {
+          if (!curTrim) break;
+          if (
+            pLines.length > 0 &&
+            (/^[ \t]*```/.test(cur) ||
+              curTrim === '$$' ||
+              curTrim === '\\[' ||
+              /^[ \t]*#{1,6}[ \t]+\S/.test(cur) ||
+              /^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/.test(cur) ||
+              /^[ \t]*>[ \t]?/.test(cur) ||
+              /^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)\S/.test(cur) ||
+              (cur.includes('|') && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])))
+          ) {
+            break;
+          }
+        }
+        pLines.push(cur);
+        // Track unclosed $$ or \[ across lines
+        let k = 0;
+        while (k < cur.length) {
+          if (!openMathTok) {
+            if (cur[k] === '$' && cur[k + 1] === '$' && (k === 0 || cur[k - 1] !== '\\')) {
+              openMathTok = '$$';
+              k += 2;
+              continue;
+            }
+            if (cur[k] === '\\' && cur[k + 1] === '[' && (k === 0 || cur[k - 1] !== '\\')) {
+              openMathTok = '\\]';
+              k += 2;
+              continue;
+            }
+          } else if (cur.startsWith(openMathTok, k) && (k === 0 || cur[k - 1] !== '\\')) {
+            openMathTok = null;
+            k += 2;
+            continue;
+          }
+          k++;
+        }
+        idx++;
+      }
+      appendParagraphWithDisplayMath(frag, pLines.join('\n'));
+    }
+
+    return frag;
+  }
+
   function extractCleanText(el, maxLen, stripPrefixRe) {
     if (!el) return '';
     const blocks = el.querySelectorAll('p, h1, h2, h3, h4, li');
     let out = '';
     const iter = blocks.length > 0 ? blocks : [el];
     for (const b of iter) {
-      if (b.closest('.katex-mathml, .cdk-visually-hidden, thinking-overlay')) continue;
+      if (b.closest('.katex-mathml, .cdk-visually-hidden, thinking-overlay, .__gem-user-md')) continue;
       const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
       if (!t) continue;
       out += (out ? ' ' : '') + t;
@@ -1704,7 +2346,150 @@
         }
         ${KATEX_SELECTION_CSS}
         ${KATEX_DISPLAY_TAG_CSS}
+        ${USER_MD_CSS}
       `;
+    }
+
+    let userMathRetryTimer = null;
+    let userMathRetryCount = 0;
+
+    function retryPendingGeminiUserMath() {
+      if (userMathRetryTimer || userMathRetryCount >= 30) return;
+      userMathRetryCount++;
+      userMathRetryTimer = setTimeout(() => {
+        userMathRetryTimer = null;
+        const pendingHosts = document.querySelectorAll('.__gem-user-md [data-gem-dehydrated="1"]');
+        if (!pendingHosts.length) {
+          userMathRetryCount = 0;
+          return;
+        }
+        const roots = new Set();
+        for (const m of pendingHosts) {
+          const host = m.closest('.__gem-user-md');
+          if (host) roots.add(host);
+        }
+        for (const host of roots) {
+          host.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
+          markTaggedKatex(host);
+        }
+        if (document.querySelector('.__gem-user-md [data-gem-dehydrated="1"]')) {
+          retryPendingGeminiUserMath();
+        }
+      }, 500);
+    }
+
+    cleanups.push(() => {
+      if (userMathRetryTimer) {
+        clearTimeout(userMathRetryTimer);
+        userMathRetryTimer = null;
+      }
+      for (const el of document.querySelectorAll('.__gem-user-md')) el.remove();
+      for (const el of document.querySelectorAll('.__gem-user-md-active')) {
+        el.classList.remove('__gem-user-md-active');
+        delete el.dataset.gemUserMdSig;
+      }
+    });
+
+    function extractGeminiQueryText(qt) {
+      const chips = [];
+      const lines = qt.querySelectorAll(':scope > p.query-text-line');
+      if (!lines.length) return { text: '', chips };
+      const outLines = [];
+      for (const lineEl of lines) {
+        let s = '';
+        const walk = (node) => {
+          if (node.nodeType === 3) {
+            s += node.nodeValue || '';
+            return;
+          }
+          if (node.nodeType !== 1) return;
+          if (node.matches('[data-at-mention-chip="true"], .query-mention-chip')) {
+            const idx = chips.length;
+            chips.push(node);
+            s += `\uE000GEMCHIP${idx}\uE001`;
+            return;
+          }
+          if (node.tagName === 'BR') {
+            s += '\n';
+            return;
+          }
+          for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+        };
+        walk(lineEl);
+        outLines.push(s);
+      }
+      return { text: outLines.join('\n'), chips };
+    }
+
+    function renderGeminiUserBubble(qt) {
+      if (!CONFIG.renderUserBubbleMarkdown || !qt || !qt.isConnected) return;
+      if (qt.closest(`.${FOLD_CLASS}`)) return;
+      const { text, chips } = extractGeminiQueryText(qt);
+      const sig = hashString32(text);
+      if (qt.dataset.gemUserMdSig === sig) return;
+      qt.dataset.gemUserMdSig = sig;
+
+      const existing = qt.querySelector(':scope > .__gem-user-md');
+      if (!hasRichUserSyntax(text)) {
+        if (existing) existing.remove();
+        qt.classList.remove('__gem-user-md-active');
+        return;
+      }
+
+      const wrapper = existing || document.createElement('div');
+      wrapper.className = '__gem-user-md';
+      let hasMath = false;
+      const frag = buildUserMarkdownFragment(text, {
+        chips,
+        createMathNode(tex, isDisplay) {
+          hasMath = true;
+          const el = document.createElement(isDisplay ? 'div' : 'span');
+          el.className = isDisplay ? 'math-block' : 'math-inline';
+          el.setAttribute('data-math', tex);
+          el.dataset.gemDehydrated = '1';
+          el.textContent = isDisplay ? `$$${tex}$$` : `$${tex}$`;
+          return el;
+        },
+      });
+      wrapper.replaceChildren(frag);
+      if (!existing) qt.appendChild(wrapper);
+      qt.classList.add('__gem-user-md-active');
+
+      if (hasMath) {
+        wrapper.dispatchEvent(new CustomEvent('__gem-rehydrate-math', { bubbles: true }));
+        const remaining = wrapper.querySelectorAll('[data-gem-dehydrated="1"]');
+        if (remaining.length) {
+          const katexObj = (pageWin && pageWin.katex) || globalThis.katex;
+          if (katexObj && typeof katexObj.render === 'function') {
+            for (const m of remaining) {
+              const tex = m.getAttribute('data-math');
+              if (tex !== null) {
+                try {
+                  katexObj.render(tex, m, {
+                    displayMode: m.classList.contains('math-block'),
+                    output: 'htmlAndMathml',
+                    throwOnError: false,
+                    errorColor: 'currentColor',
+                    macros: GEMINI_KATEX_MACROS,
+                  });
+                } catch {
+                  // Keep fallback text if KaTeX throws.
+                }
+              }
+              delete m.dataset.gemDehydrated;
+            }
+          } else {
+            retryPendingGeminiUserMath();
+          }
+        }
+        markTaggedKatex(wrapper);
+      }
+    }
+
+    function renderGeminiUserBubblesIn(root) {
+      if (!CONFIG.renderUserBubbleMarkdown || !root) return;
+      const qts = root.querySelectorAll('user-query div.query-text');
+      for (const qt of qts) renderGeminiUserBubble(qt);
     }
 
     function centerImageElement(img) {
@@ -1853,21 +2638,24 @@
       onBeforeAttach: () => {
         ensureStyleTag(WIDE_STYLE_ID, buildWideCss());
         markTaggedKatex(document);
+        renderGeminiUserBubblesIn(document);
       },
       onUnfold: (turn) => {
+        renderGeminiUserBubblesIn(turn);
         centerTurnImages(turn);
         markTaggedKatex(turn);
       },
       dehydrateDelayMs: CONFIG.dehydrateFoldedMath ? 4000 : 0,
       onDehydrate: dehydrateTurnMath,
       onRehydrate: (turn, skipFoldedBlocks = true) => {
+        renderGeminiUserBubblesIn(turn);
         rehydrateTurnMath(turn, skipFoldedBlocks);
         markTaggedKatex(turn);
       },
-      pollTailForUnfold: CONFIG.centerImages,
+      pollTailForUnfold: CONFIG.centerImages || CONFIG.renderUserBubbleMarkdown,
       enableLoadAll: true,
       blockContainerSelector: CONFIG.streamContentVisibility
-        ? 'div.markdown.markdown-main-panel, user-query div.query-text'
+        ? 'div.markdown.markdown-main-panel, user-query div.query-text:not(.__gem-user-md-active), user-query div.__gem-user-md'
         : null,
       keepTailBlocks: CONFIG.keepTailBlocks,
       getTurnPreview(turn) {
@@ -2024,8 +2812,95 @@
           }
           ${KATEX_SELECTION_CSS}
           ${KATEX_DISPLAY_TAG_CSS}
+          ${USER_MD_CSS}
         `
       );
+    }
+
+    cleanups.push(() => {
+      for (const el of document.querySelectorAll('.__gem-user-md')) el.remove();
+      for (const el of document.querySelectorAll('.__gem-user-md-active')) {
+        el.classList.remove('__gem-user-md-active');
+        delete el.dataset.gemUserMdSig;
+      }
+    });
+
+    function extractNbUserBubbleText(host) {
+      const parts = [];
+      for (const child of host.childNodes) {
+        if (child.nodeType === 1 && (child.classList.contains('__gem-user-md') || child.classList.contains('cdk-visually-hidden'))) {
+          continue;
+        }
+        if (child.nodeType === 3) {
+          parts.push(child.nodeValue || '');
+        } else if (child.nodeType === 1) {
+          const ps = child.querySelectorAll ? child.querySelectorAll('p') : [];
+          if (ps.length > 0) {
+            parts.push(Array.from(ps).map((p) => p.textContent || '').join('\n'));
+          } else {
+            parts.push(child.textContent || '');
+          }
+        }
+      }
+      return parts.join('\n').replace(/^\n+|\n+$/g, '');
+    }
+
+    function renderNbUserBubble(host) {
+      if (!CONFIG.renderUserBubbleMarkdown || !host || !host.isConnected) return;
+      if (host.closest(`.${FOLD_CLASS}`)) return;
+      const text = extractNbUserBubbleText(host);
+      const sig = hashString32(text);
+      if (host.dataset.gemUserMdSig === sig) return;
+
+      const existing = host.querySelector(':scope > .__gem-user-md');
+      if (!hasRichUserSyntax(text)) {
+        host.dataset.gemUserMdSig = sig;
+        if (existing) existing.remove();
+        host.classList.remove('__gem-user-md-active');
+        return;
+      }
+
+      let unavailable = false;
+      const wrapper = existing || document.createElement('div');
+      wrapper.className = '__gem-user-md';
+      wrapper.dataset.gemKatex = '1';
+      const frag = buildUserMarkdownFragment(text, {
+        createMathNode(tex, isDisplay) {
+          const bdi = document.createElement('bdi');
+          bdi.dir = 'ltr';
+          bdi.className = isDisplay ? 'math-element display-math gem-nb-math-block' : 'math-element';
+          bdi.dataset.gemKatex = '1';
+          const inner = document.createElement('span');
+          const status = renderNotebookKatex(tex, inner, isDisplay);
+          if (status === 'unavailable') {
+            unavailable = true;
+            inner.textContent = isDisplay ? `$$${tex}$$` : `$${tex}$`;
+          } else if (status !== 'ok') {
+            inner.textContent = isDisplay ? `$$${tex}$$` : `$${tex}$`;
+          } else {
+            markTaggedKatex(inner);
+          }
+          bdi.appendChild(inner);
+          return bdi;
+        },
+      });
+      if (unavailable) return;
+      host.dataset.gemUserMdSig = sig;
+      wrapper.replaceChildren(frag);
+      if (!existing) host.appendChild(wrapper);
+      host.classList.add('__gem-user-md-active');
+    }
+
+    function renderNbUserBubblesIn(root) {
+      if (!CONFIG.renderUserBubbleMarkdown || !root) return;
+      const cards = root.querySelectorAll('.from-user-message-inner-content');
+      if (cards.length > 0) {
+        for (const c of cards) renderNbUserBubble(c);
+        return;
+      }
+      for (const c of root.querySelectorAll('.from-user-message-card-content')) {
+        renderNbUserBubble(c);
+      }
     }
 
     function normalizeTex(tex) {
@@ -2283,8 +3158,12 @@
     }
 
     function renderMathIn(root) {
-      if (!CONFIG.renderNotebookMath || !root) return;
+      if (!root) return;
       if (root !== document && root.nodeType === 1 && root.classList?.contains(FOLD_CLASS)) return;
+      if (CONFIG.renderUserBubbleMarkdown) {
+        renderNbUserBubblesIn(root);
+      }
+      if (!CONFIG.renderNotebookMath) return;
       renderFailedBdiElements(root);
       const paras = root.querySelectorAll('div.paragraph, li.paragraph, blockquote.paragraph, p.paragraph');
       for (const para of paras) {
@@ -2294,7 +3173,7 @@
     }
 
     ensureNbStyle();
-    if (CONFIG.renderNotebookMath) {
+    if (CONFIG.renderNotebookMath || CONFIG.renderUserBubbleMarkdown) {
       const scanDoc = () => {
         const pairs = document.querySelectorAll('div.chat-panel-content > div.chat-message-pair');
         if (pairs.length > 0) {
