@@ -29,6 +29,28 @@ Choose either the Chrome extension or the auto-updating userscript:
 
 ---
 
+## Benchmarks
+
+Measured on a real math-heavy Google Gemini conversation (**21 turns, 1,330 KaTeX formulas**) in Chrome on Apple Silicon macOS:
+
+| Metric | Baseline (Native Gemini) | With GemOpt | Improvement |
+| :--- | ---: | ---: | :--- |
+| **Chat DOM nodes** (`#chat-history`) | 80,555 | 14,072 | **−82.5%** (1,252 off-screen formulas dehydrated) |
+| **Active layout DOM nodes** (unfolded turns) | 80,555 | 7,504 | **−90.7%** (19 of 21 turns folded) |
+| **Streaming HTML parse** (40 blocks, 167 KB) | 168.4 ms | 3.9 ms | **43.2× faster** ($O(N^2) \to O(N)$ incremental diff) |
+| **KaTeX formula re-render** (100 unique formulas) | 8.6 ms | 2.1 ms | **4.1× faster** (LRU `cloneNode` cache) |
+
+<details>
+<summary>Methodology</summary>
+
+- **DOM & layout nodes**: Counted inside `infinite-scroller.chat-history` with 19 off-screen turns folded and 1,252 off-screen formulas dehydrated vs. the exact node count of all 1,330 hydrated KaTeX subtrees.
+- **Streaming HTML parse**: Replayed a 40-block (167 KB) response growing one block per chunk through `<template>` parsing + math selector scanning, comparing cumulative full-document re-parsing against incremental tail-block parsing.
+- **KaTeX cache**: Timed 100 distinct formulas extracted from the conversation comparing cold KaTeX DOM tree creation (`__renderToDomTree` + `toNode`) against cached `cloneNode(true)` replay.
+
+</details>
+
+---
+
 ## Feature Matrix
 
 ### Core Capabilities
