@@ -32,9 +32,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ZIP_PATH="$(ls dist/gemini-web-optimization-extension-v*.zip | head -n 1)"
+          ZIP_PATH="$(ls dist/gemopt-v*.zip | head -n 1)"
           gh release create "$GITHUB_REF_NAME" \
             "$ZIP_PATH" \
-            userscript/gemini-web-optimization.user.js \
+            userscript/gemopt.user.js \
             --title "GemOpt $GITHUB_REF_NAME" \
             --generate-notes

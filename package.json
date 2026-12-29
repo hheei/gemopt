@@ -1,9 +1,9 @@
 {
-  "name": "gemini-web-optimization",
+  "name": "gemopt",
   "version": "2.11.1",
   "private": true,
   "description": "Boost Gemini & NotebookLM speed & UX: stream cache, auto-fold, minimap, KaTeX & Markdown bubbles, composer tools. Unofficial.",
-  "repository": "https://github.com/hheei/gemini-web-optimization",
+  "repository": "https://github.com/hheei/gemopt",
   "scripts": {
     "build": "node scripts/build-userscript.mjs",
     "check": "node scripts/build-userscript.mjs --check",

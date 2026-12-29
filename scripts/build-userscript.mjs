@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXT_DIR = path.join(ROOT_DIR, 'extension');
-const USERSCRIPT_PATH = path.join(ROOT_DIR, 'userscript', 'gemini-web-optimization.user.js');
+const USERSCRIPT_PATH = path.join(ROOT_DIR, 'userscript', 'gemopt.user.js');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const AUTOBOOT_MARKER = '// __GEM_STREAM_BOOST_AUTOBOOT__';
@@ -25,12 +25,12 @@ function parseGitHubRepo(pkg) {
 function buildUserscriptHeader(manifest, pkg) {
   const repoSlug = parseGitHubRepo(pkg);
   const rawUrl = repoSlug
-    ? `https://raw.githubusercontent.com/${repoSlug}/main/userscript/gemini-web-optimization.user.js`
+    ? `https://raw.githubusercontent.com/${repoSlug}/main/userscript/gemopt.user.js`
     : null;
   return [
     '// ==UserScript==',
     `// @name         ${manifest.short_name || manifest.name}`,
-    '// @namespace    local.gemini.web.optimization',
+    `// @namespace    ${repoSlug ? `https://github.com/${repoSlug}` : 'gemopt'}`,
     `// @version      ${manifest.version}`,
     `// @description  ${manifest.description}`,
     ...(repoSlug ? [`// @homepageURL  https://github.com/${repoSlug}`] : []),
@@ -123,11 +123,11 @@ function run() {
 
   if (args.has('--check')) {
     if (!fs.existsSync(USERSCRIPT_PATH)) {
-      throw new Error('userscript/gemini-web-optimization.user.js is missing. Run `npm run build`.');
+      throw new Error('userscript/gemopt.user.js is missing. Run `npm run build`.');
     }
     const existing = readText(USERSCRIPT_PATH);
     if (existing !== generated) {
-      throw new Error('userscript/gemini-web-optimization.user.js is out of sync with extension/. Run `npm run build`.');
+      throw new Error('userscript/gemopt.user.js is out of sync with extension/. Run `npm run build`.');
     }
     checkSyntax(USERSCRIPT_PATH);
     console.log(`check ok (v${manifest.version})`);
@@ -137,11 +137,11 @@ function run() {
   fs.mkdirSync(path.dirname(USERSCRIPT_PATH), { recursive: true });
   fs.writeFileSync(USERSCRIPT_PATH, generated, 'utf8');
   checkSyntax(USERSCRIPT_PATH);
-  console.log(`built userscript/gemini-web-optimization.user.js (v${manifest.version})`);
+  console.log(`built userscript/gemopt.user.js (v${manifest.version})`);
 
   if (args.has('--pack')) {
     fs.mkdirSync(DIST_DIR, { recursive: true });
-    const zipName = `gemini-web-optimization-extension-v${manifest.version}.zip`;
+    const zipName = `gemopt-v${manifest.version}.zip`;
     const zipPath = path.join(DIST_DIR, zipName);
     if (fs.existsSync(zipPath)) fs.rmSync(zipPath);
     execFileSync('zip', ['-qr', zipPath, '.'], { cwd: EXT_DIR, stdio: 'inherit' });

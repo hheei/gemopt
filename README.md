@@ -1,96 +1,119 @@
 # GemOpt — Improve UX and Performance for Gemini Web & NotebookLM
 
-提升 **Google Gemini (`gemini.google.com`)** 與 **NotebookLM (`notebook.google.com`)** 長對話與數學公式的流暢度與閱讀寫作體驗（非官方擴充功能，與 Google 無關）。
+Eliminate streaming lag and memory bloat on **Google Gemini (`gemini.google.com`)** and **NotebookLM (`notebook.google.com`)**, while upgrading math rendering, partial formula copying, user message formatting, and composer ergonomics.
+
+> Unofficial community extension. Not affiliated with Google.
 
 ---
 
-## 安裝方式
+## Installation
 
-提供兩種免費安裝方式（透過 GitHub Releases 與 Raw 連結分發），任選一種即可：
+Choose either the Chrome extension or the auto-updating userscript:
 
-### 方式一：Chrome 擴充功能（推薦）
+### Option 1: Chrome Extension (Recommended)
 
-1. 從 GitHub **Releases** 下載最新版的 `gemini-web-optimization-extension-v*.zip` 並解壓（或直接 Clone 本專案）
-2. 打開 Chrome 網址列前往 `chrome://extensions`
-3. 開啟右上角 **開發人員模式**
-4. 點選 **載入未封裝項目**，選擇解壓後的資料夾（或專案內的 [`extension/`](./extension/)）
+1. Download the latest `gemopt-v*.zip` from [GitHub Releases](https://github.com/hheei/gemopt/releases) and unzip it (or clone this repository).
+2. Open `chrome://extensions` in Chrome.
+3. Enable **Developer mode** in the top-right corner.
+4. Click **Load unpacked** and select the extracted folder (or [`extension/`](./extension/) from a local clone).
 
-> 點擊工具列擴充功能圖示可隨時切換開關，圖示徽章會顯示目前已折疊的對話輪數。
+> Click the toolbar icon at any time to toggle auto-folding on/off; the badge shows the number of currently folded turns.
 
-### 方式二：油猴腳本（支援自動更新，適用桌面 & iOS Safari Userscripts）
+### Option 2: Userscript (Desktop & iOS Safari Userscripts)
 
-1. 確認已安裝 **Violentmonkey / Tampermonkey**（桌面），或 iOS Safari 的 **Userscripts** 等腳本管理器
-2. 點開 [`userscript/gemini-web-optimization.user.js`](./userscript/gemini-web-optimization.user.js) 並點右上角 **Raw**（腳本已內建 `@updateURL` / `@downloadURL`，安裝後會自動檢查更新）
-3. 在彈出的腳本管理器頁面點選 **安裝** 即可
+1. Install a userscript manager such as **Violentmonkey** / **Tampermonkey** (desktop) or **Userscripts** (iOS Safari).
+2. Click the direct install link: [`userscript/gemopt.user.js` (Raw)](https://raw.githubusercontent.com/hheei/gemopt/main/userscript/gemopt.user.js).
+3. Confirm installation in your userscript manager. `@updateURL` and `@downloadURL` are configured for automatic updates.
 
-> 手機端觸控裝置支援於右側導覽條**按住上下滑動預覽跳轉**，並於導覽條頂端提供頁內折疊開關。
+> On touch devices, press and drag along the right-side minimap to scrub and jump between turns, with an inline toggle button at the top of the minimap.
 
 ---
 
-## 功能矩陣
+## Feature Matrix
 
-### 核心功能對照
+### Core Capabilities
 
-| 功能分類 | 功能項目 | 說明 | Gemini | NotebookLM |
+| Category | Feature | Description | Gemini | NotebookLM |
 | :--- | :--- | :--- | :---: | :---: |
-| **串流加速** | 數學公式快取與容錯 | 重複公式命中快取消除卡頓，並自動修復常見雙重上下標語法錯誤 | ✅ | — |
-| **串流加速** | 增量內容更新與節流 | 僅更新變動中的尾端段落與節點，維持串流與操作順暢 | ✅ | — |
-| **記憶體瘦身** | 對話輪自動折疊 | 自動收合畫面可視範圍外的歷史對話，保留上下預載緩衝 | ✅ | ✅ |
-| **記憶體瘦身** | 長回答分段折疊 | 自動折疊單一長回答內已捲離畫面的早期段落與清單項目 | ✅ | ✅ |
-| **記憶體瘦身** | 離畫面公式卸載與重繪 | 折疊對話輪延遲釋放內部公式 DOM，回捲或列印時自動重繪 | ✅ | — |
-| **記憶體瘦身** | 自動資源清理 | 切換對話或閒置時自動釋放暫存與監聽器，降低長期分頁佔用 | ✅ | ✅ |
-| **導覽體驗** | 右側快速跳轉導覽條 | 懸停預覽提問與回答摘要、一鍵跳轉指定輪次或全部載入 | ✅ | ✅ |
-| **導覽體驗** | 列印自動展開 | 列印頁面時自動還原所有已折疊內容與公式 | ✅ | ✅ |
-| **版面與公式** | 閱讀寬度與圖片置中 | 放寬對話顯示區域、微調氣泡寬度，並自動置中窄版圖片卡片 | ✅ | ✅ |
-| **版面與公式** | 未解析公式補渲染 | 自動補渲染 NotebookLM 中未轉換的 `\[ ... \]`／`\(...\)` 公式並修正選取樣式 | — | ✅ |
-| **版面與公式** | 公式部分複製修正 | 僅選取公式子區段時只複製所選內容，防止被強制整條展開並清理隱藏字元與異常換行 | ✅ | ✅ |
-| **版面與公式** | 使用者氣泡自動渲染 | 自動將使用者提問氣泡內的 LaTeX（`$...$`／`$$...$$`／`\[...\]`／`\(...\)`）與 Markdown 轉成排版與公式，不影響編輯與複製 | ✅ | ✅ |
-| **寫作輔助** | Composer 游標公式氣泡 | 輸入框游標進入公式時自動於上方浮出單公式即時預覽（含未閉合提醒與 KaTeX 語法報錯） | ✅ | ✅ |
-| **寫作輔助** | Composer 即時 Markdown 排版 | 在 Gemini 輸入框內即時套用真正的粗體、斜體、行內碼、刪除線、標題與引用排版，同時保留原碼送出並柔化定界符 | ✅ | — |
+| **Streaming Performance** | KaTeX cache & error tolerance | LRU-caches rendered formulas during streaming and auto-repairs common double sub/superscript parse errors | ✅ | — |
+| **Streaming Performance** | Incremental HTML & DOM diffing | Incrementally sanitizes/hydrates only changing trailing blocks, throttles heavy frames, and accelerates large pastes | ✅ | — |
+| **Memory Optimization** | Sliding-window turn folding | Automatically collapses off-screen conversation turns while keeping a smooth preload margin | ✅ | ✅ |
+| **Memory Optimization** | Long-response block folding | Collapses off-screen paragraphs and list items inside long individual responses | ✅ | ✅ |
+| **Memory Optimization** | Off-screen math dehydration | Unloads KaTeX DOM trees inside folded turns and rehydrates them on scroll-back or print | ✅ | — |
+| **Memory Optimization** | Automatic cleanup | Releases caches and observers on route change or idle | ✅ | ✅ |
+| **Navigation** | Quick-jump turn minimap | Right-side minimap with hover/scrub previews, one-click jumping, and load-all history button | ✅ | ✅ |
+| **Navigation** | Auto-expand on print | Automatically restores all folded turns and math before printing | ✅ | ✅ |
+| **Layout & Math** | Wider reading layout & image centering | Expands narrow conversation columns (including NotebookLM Luminous UI) and centers narrow image cards | ✅ | ✅ |
+| **Layout & Math** | KaTeX 0.19.0 & tag overlap fix | Fixes selection glitches and prevents `\tag{...}` equation numbers from overlapping long display formulas | ✅ | ✅ |
+| **Layout & Math** | Partial formula copy fix | Selecting part of an equation copies only the selected sub-expression instead of forcing a full-formula copy, stripping zero-width spaces and fixing fraction order | ✅ | ✅ |
+| **Layout & Math** | Unparsed NotebookLM math fallback | Renders unparsed `\[...\]` / `\(...\)` expressions in NotebookLM using the page's native KaTeX | — | ✅ |
+| **Layout & Math** | User chat bubble Markdown & LaTeX | Automatically renders Markdown and LaTeX (`$...$`, `$$...$$`, `\[...\]`, `\(...\)`) inside sent user bubbles without affecting Edit or Copy | ✅ | ✅ |
+| **Composer UX** | Live Markdown formatting | Applies real bold, italic, inline code, strikethrough, headings, blockquotes, and fenced code blocks in the Gemini composer while preserving raw Markdown on send | ✅ | — |
+| **Composer UX** | Caret formula preview popover | Automatically shows a live KaTeX preview (with syntax error & unclosed delimiter hints) whenever the cursor enters a formula | ✅ | ✅ |
 
-### 安裝版本差異
+### Extension vs. Userscript
 
-| 項目 | Chrome 擴充功能 | 油猴腳本 |
+| Aspect | Chrome Extension (`gemopt-v*.zip`) | Userscript (`gemopt.user.js`) |
 | :--- | :---: | :---: |
-| **開關與狀態操作** | 工具列點擊切換 ＋ 圖示數字徽章 | 腳本管理器選單指令切換 |
-| **KaTeX 公式庫** | 直接複用頁面原生 KaTeX（免打包、對齊版本） | 直接複用頁面原生 KaTeX（無需外部 CDN） |
-| **支援網域** | `gemini.google.com`、`notebook.google.com` | `gemini.google.com`、`notebook.google.com` |
+| **Toggle & status** | Toolbar icon click + folded-turn badge | Userscript manager menu command |
+| **KaTeX engine** | Reuses page-native KaTeX (no bundled copy or CDN) | Reuses page-native KaTeX (no external CDN) |
+| **Updates** | Re-download from GitHub Releases | Automatic via `@updateURL` / `@downloadURL` |
+| **Supported hosts** | `gemini.google.com`, `notebook.google.com` | `gemini.google.com`, `notebook.google.com` |
 
 ---
 
-## 進階設定（選用）
+## Configuration (Optional)
 
-如需調整預設參數（例如對話最大寬度、預載緩衝或開關個別功能），可修改 [`extension/content.js`](./extension/content.js) 頂部的 `CONFIG`：
+You can customize defaults in the `CONFIG` object at the top of [`extension/content.js`](./extension/content.js):
 
-| 選項 | 預設值 | 說明 |
+| Option | Default | Description |
 | :--- | :--- | :--- |
-| `contentMaxWidth` | `'1200px'` | 對話內文最大寬度（可設為 `'1000px'`、`'1400px'` 或 `'100%'`） |
-| `contentSidePadding` | `'32px'` | 內文區左右合計預留邊距 |
-| `userBubbleMaxWidth` | `'min(900px, 85%)'` | 使用者提問氣泡最大寬度 |
-| `inputMaxWidth` | `false` | 底部輸入框最大寬度（`false` 維持原生寬度） |
-| `centerImages` | `true` | 自動將較窄的大圖片卡片置中 |
-| `keepTailTurns` | `1` | 永遠保持展開的尾端對話輪數 |
-| `preloadMargin` | `'900px 0px'` | 滑動視窗上下預載緩衝區 |
-| `streamContentVisibility` | `true` | 長回答串流／瀏覽時折疊離畫面段落與公式 |
-| `keepTailBlocks` | `6` | 長回答末尾永遠保持展開的區塊數 |
-| `incrementalStreamRender` | `true` | 啟用串流增量加速 |
-| `dehydrateFoldedMath` | `true` | 對話輪折疊後卸載內部公式 DOM、回捲時重繪 |
-| `showNavBar` | `true` | 顯示右側快速跳轉導覽條 |
-| `renderNotebookMath` | `true` | 自動補渲染 NotebookLM 未解析公式 |
-| `virtualizeNotebook` | `true` | 啟用 NotebookLM 對話滑動折疊 |
-| `fixPartialFormulaCopy` | `true` | 選取公式部分內容並複製時僅複製所選區段並清理 KaTeX 隱藏字元 |
-| `renderUserBubbleMarkdown` | `true` | 自動渲染使用者對話氣泡內的 LaTeX 與 Markdown 語法 |
-| `composerMathPopover` | `true` | 輸入框游標進入公式時自動顯示單公式即時預覽氣泡 |
-| `composerMarkdownFormat` | `true` | 在 Gemini 輸入框即時套用真正的 Markdown 格式（粗體、斜體、行內碼、刪除線、標題、引用） |
+| `contentMaxWidth` | `'1200px'` | Maximum width of conversation content (`'1000px'`, `'1400px'`, `'100%'`, etc.) |
+| `contentSidePadding` | `'32px'` | Combined horizontal padding reserved around content |
+| `userBubbleMaxWidth` | `'min(900px, 85%)'` | Maximum width of user prompt bubbles on Gemini |
+| `inputMaxWidth` | `false` | Custom composer max width (`false` keeps native width) |
+| `centerImages` | `true` | Center narrow large image cards inside responses |
+| `keepTailTurns` | `1` | Number of trailing turns always kept unfolded |
+| `preloadMargin` | `'900px 0px'` | IntersectionObserver preload margin above/below viewport |
+| `streamContentVisibility` | `true` | Fold off-screen blocks inside long responses |
+| `keepTailBlocks` | `6` | Number of trailing blocks kept unfolded in a long response |
+| `incrementalStreamRender` | `true` | Enable incremental streaming & KaTeX caching |
+| `dehydrateFoldedMath` | `true` | Dehydrate off-screen KaTeX DOM inside folded turns |
+| `showNavBar` | `true` | Show the right-side quick-jump turn minimap |
+| `renderNotebookMath` | `true` | Auto-render unparsed `\[...\]` / `\(...\)` math in NotebookLM |
+| `virtualizeNotebook` | `true` | Enable sliding-window turn folding in NotebookLM |
+| `fixPartialFormulaCopy` | `true` | Copy only the selected sub-expression when partially selecting a formula |
+| `renderUserBubbleMarkdown` | `true` | Render Markdown and LaTeX inside sent user chat bubbles |
+| `composerMathPopover` | `true` | Show a live KaTeX preview popover when the caret is inside a formula |
+| `composerMarkdownFormat` | `true` | Apply live Markdown formatting inside the Gemini composer |
 
 ---
 
-## 開發建置（維護用）
+## Development
 
-需 Node.js（無需安裝外部套件）：
+Requires Node.js (zero external npm dependencies):
 
 ```bash
-npm run build   # 依 extension/ 重新生成油猴腳本
-npm run check   # 檢查語法與雙版本是否同步
-npm run pack    # 打包擴充功能壓縮檔至 dist/
+npm run build   # Regenerate userscript/gemopt.user.js from extension/
+npm run check   # Validate syntax, metadata limits, version sync, and userscript sync
+npm run pack    # Build dist/gemopt-v<version>.zip
 ```
+
+### Releasing
+
+Tagging and pushing a version matching `extension/manifest.json` and `package.json` triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml) to build and publish a GitHub Release automatically:
+
+```bash
+git tag v2.11.1
+git push origin main v2.11.1
+```
+
+---
+
+## Privacy
+
+GemOpt runs 100% locally in your browser. It makes **zero** external network requests, loads **zero** remote scripts, and collects **zero** user data.
+
+## License
+
+[MIT](./LICENSE)

@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         GemOpt
-// @namespace    local.gemini.web.optimization
+// @namespace    https://github.com/hheei/gemopt
 // @version      2.11.1
 // @description  Boost Gemini & NotebookLM speed & UX: stream cache, auto-fold, minimap, KaTeX & Markdown bubbles, composer tools. Unofficial.
-// @homepageURL  https://github.com/hheei/gemini-web-optimization
-// @updateURL    https://raw.githubusercontent.com/hheei/gemini-web-optimization/main/userscript/gemini-web-optimization.user.js
-// @downloadURL  https://raw.githubusercontent.com/hheei/gemini-web-optimization/main/userscript/gemini-web-optimization.user.js
+// @homepageURL  https://github.com/hheei/gemopt
+// @updateURL    https://raw.githubusercontent.com/hheei/gemopt/main/userscript/gemopt.user.js
+// @downloadURL  https://raw.githubusercontent.com/hheei/gemopt/main/userscript/gemopt.user.js
 // @match        https://gemini.google.com/*
 // @match        https://notebook.google.com/*
 // @inject-into  page
