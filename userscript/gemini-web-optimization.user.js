@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gemini-web-optimization
 // @namespace    local.gemini.web.optimization
-// @version      2.10.0
+// @version      2.11.0
 // @description  Eliminate Gemini O(N^2) streaming freeze & memory bloat, auto-fold off-screen turns & blocks, quick-jump minimap, widen reading area, and fix NotebookLM KaTeX math
 // @match        https://gemini.google.com/*
 // @match        https://notebook.google.com/*
@@ -52,11 +52,16 @@
     fixPartialFormulaCopy: true,
     // 自動渲染使用者對話氣泡內的 LaTeX 與 Markdown 語法（不影響原始編輯與複製）
     renderUserBubbleMarkdown: true,
+    // 在輸入框內打字時，游標進入公式自動在上方浮出單公式即時預覽氣泡（含語法錯誤提示）
+    composerMathPopover: true,
+    // 在 Gemini 輸入框內即時套用真正的 Markdown 格式（粗體、斜體、行內碼、刪除線、標題、引用）並柔化語法符號
+    composerMarkdownFormat: true,
   };
   // ============================
 
   if (location.hostname === 'gemini.google.com') {
     document.documentElement.dataset.gemStreamBoost = CONFIG.incrementalStreamRender ? '1' : '0';
+    document.documentElement.dataset.gemComposerMd = CONFIG.composerMarkdownFormat ? '1' : '0';
   }
 
   const HOST = location.hostname;
@@ -3295,6 +3300,485 @@
     return cleanup;
   }
 
+  function installComposerMathBridge(pageWin) {
+    if (!pageWin || typeof pageWin !== 'object') return null;
+    if (typeof pageWin.__gemComposerMathBridgeCleanup === 'function') {
+      try {
+        pageWin.__gemComposerMathBridgeCleanup();
+      } catch {
+        // Ignore stale cleanup error.
+      }
+    }
+
+    const pageDoc = pageWin.document || document;
+    const MACROS = {
+      '\\label': { tokens: [{ text: '\\relax' }], numArgs: 1 },
+      '\u00b7': '\\TextOrMath{\u22c5}{\\cdotp}',
+    };
+
+    function onComposerRenderMath(ev) {
+      const target = ev && ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const tex = target.getAttribute('data-math');
+      if (tex === null) return;
+      const katexObj = pageWin.katex;
+      if (!katexObj || typeof katexObj.render !== 'function') return;
+      const displayMode = target.getAttribute('data-math-block') === 'true';
+      delete target.dataset.gemMathErr;
+      delete target.dataset.gemMathHint;
+
+      try {
+        katexObj.render(tex, target, {
+          displayMode,
+          throwOnError: true,
+          output: 'html',
+          macros: MACROS,
+        });
+        target.dataset.gemMathOk = '1';
+        return;
+      } catch (err) {
+        const errMsg = err && err.message ? String(err.message).replace(/^KaTeX parse error:\s*/i, '') : 'LaTeX syntax error';
+        const repaired = gemRepairFailedKatexTex(tex);
+        if (repaired && repaired !== tex) {
+          const probe = pageDoc.createElement('span');
+          try {
+            katexObj.render(repaired, probe, {
+              displayMode,
+              throwOnError: true,
+              output: 'html',
+              macros: MACROS,
+            });
+            target.textContent = '';
+            while (probe.firstChild) target.appendChild(probe.firstChild);
+            target.dataset.gemMathOk = '1';
+            target.dataset.gemMathHint = '已自動相容雙重上下標';
+            return;
+          } catch {
+            // Fall through to error preview.
+          }
+        }
+        try {
+          katexObj.render(tex, target, {
+            displayMode,
+            throwOnError: false,
+            output: 'html',
+            errorColor: '#d93025',
+            macros: MACROS,
+          });
+        } catch {
+          target.textContent = tex;
+        }
+        target.dataset.gemMathOk = '1';
+        target.dataset.gemMathErr = errMsg;
+      }
+    }
+
+    pageDoc.addEventListener('__gem-composer-render-math', onComposerRenderMath, true);
+    const cleanup = () => {
+      pageDoc.removeEventListener('__gem-composer-render-math', onComposerRenderMath, true);
+      if (pageWin.__gemComposerMathBridgeCleanup === cleanup) {
+        delete pageWin.__gemComposerMathBridgeCleanup;
+      }
+    };
+    pageWin.__gemComposerMathBridgeCleanup = cleanup;
+    return cleanup;
+  }
+
+  function installGeminiComposerMarkdown(pageWin) {
+    if (!pageWin || typeof pageWin !== 'object') return null;
+    if (typeof pageWin.__gemComposerMdCleanup === 'function') {
+      try {
+        pageWin.__gemComposerMdCleanup();
+      } catch {
+        // Ignore stale cleanup error.
+      }
+    }
+
+    const pageDoc = pageWin.document || document;
+    const EXTRA_FORMATS = ['italic', 'code', 'strike', 'header', 'blockquote', 'code-block'];
+    const INLINE_KEYS = ['bold', 'italic', 'code', 'strike'];
+    const MAX_LEN = 15000;
+    let isComposing = false;
+    let isSyncing = false;
+    let syncTimer = null;
+
+    function findInlineDollarClose(str, openIdx) {
+      const n = str.length;
+      if (openIdx + 1 >= n) return -1;
+      const nextCh = str[openIdx + 1];
+      if (nextCh === '$' || nextCh === ' ' || nextCh === '\t' || nextCh === '\n' || nextCh === '\r') return -1;
+      for (let i = openIdx + 1; i < n; i++) {
+        const ch = str[i];
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === '\n' && str[i + 1] === '\n') return -1;
+        if (ch === '$') {
+          if (str[i + 1] === '$') return -1;
+          const prevCh = str[i - 1];
+          if (prevCh === ' ' || prevCh === '\t' || prevCh === '\n' || prevCh === '\r') continue;
+          const afterCh = str[i + 1];
+          if (afterCh && afterCh >= '0' && afterCh <= '9') continue;
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function findDisplayClose(str, openIdx, closeTok) {
+      const n = str.length;
+      for (let i = openIdx + 2; i <= n - 2; i++) {
+        if (str[i] === '\\' && closeTok === '$$') {
+          i++;
+          continue;
+        }
+        if (str.startsWith(closeTok, i)) {
+          if (closeTok === '\\]' && i > 0 && str[i - 1] === '\\') continue;
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function computeDesiredFormats(text) {
+      const n = text.length;
+      const inlineMask = new Uint8Array(n); // bit 1: bold, 2: italic, 4: code, 8: strike
+      const skipMask = new Uint8Array(n); // 1 = math or fenced code (do not format markdown inside)
+      const lineFormats = new Map(); // newlineIndex -> { header: 0|1|2|3, blockquote: boolean, codeBlock: boolean }
+
+      // 1. Mark fenced code blocks, inline code, and math spans
+      let i = 0;
+      while (i < n) {
+        const ch = text[i];
+        if ((i === 0 || text[i - 1] === '\n') && /^[ \t]*```/.test(text.slice(i, i + 16))) {
+          let fenceStart = i;
+          while (text[fenceStart] === ' ' || text[fenceStart] === '\t') fenceStart++;
+          let tickEnd = fenceStart + 3;
+          while (text[tickEnd] === '`') tickEnd++;
+          const fence = text.slice(fenceStart, tickEnd);
+          const nlAfter = text.indexOf('\n', tickEnd);
+          if (nlAfter !== -1) {
+            let searchFrom = nlAfter;
+            let closeLineEnd = -1;
+            while (searchFrom < n) {
+              const nextNl = text.indexOf('\n', searchFrom + 1);
+              const lineSlice = text.slice(searchFrom + 1, nextNl === -1 ? n : nextNl);
+              const trimmedLine = lineSlice.trim();
+              if (trimmedLine.startsWith(fence) && /^`+$/.test(trimmedLine) && trimmedLine.length >= fence.length) {
+                closeLineEnd = nextNl === -1 ? n : nextNl + 1;
+                break;
+              }
+              if (nextNl === -1) break;
+              searchFrom = nextNl;
+            }
+            const endPos = closeLineEnd !== -1 ? closeLineEnd : n;
+            for (let k = i; k < endPos; k++) {
+              skipMask[k] = 1;
+              if (text[k] === '\n') {
+                lineFormats.set(k, { header: 0, blockquote: false, codeBlock: true });
+              }
+            }
+            i = endPos;
+            continue;
+          }
+        }
+        if (ch === '`') {
+          let tickCount = 1;
+          while (text[i + tickCount] === '`') tickCount++;
+          const delim = '`'.repeat(tickCount);
+          const closeIdx = text.indexOf(delim, i + tickCount);
+          const nlIdx = text.indexOf('\n', i + tickCount);
+          if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+            for (let k = i + tickCount; k < closeIdx; k++) inlineMask[k] |= 4;
+            for (let k = i; k < closeIdx + tickCount; k++) skipMask[k] = 1;
+            i = closeIdx + tickCount;
+            continue;
+          }
+          i += tickCount;
+          continue;
+        }
+        if (ch === '$' && text[i + 1] === '$' && (i === 0 || text[i - 1] !== '\\')) {
+          const closeIdx = findDisplayClose(text, i, '$$');
+          const endPos = closeIdx !== -1 ? closeIdx + 2 : (text.indexOf('\n\n', i + 2) !== -1 ? text.indexOf('\n\n', i + 2) : n);
+          for (let k = i; k < endPos; k++) skipMask[k] = 1;
+          i = endPos;
+          continue;
+        }
+        if (ch === '\\' && (i === 0 || text[i - 1] !== '\\') && (text[i + 1] === '[' || text[i + 1] === '(')) {
+          const isDisp = text[i + 1] === '[';
+          const closeIdx = isDisp ? findDisplayClose(text, i, '\\]') : text.indexOf('\\)', i + 2);
+          const endPos = closeIdx !== -1 ? closeIdx + 2 : (text.indexOf(isDisp ? '\n\n' : '\n', i + 2) !== -1 ? text.indexOf(isDisp ? '\n\n' : '\n', i + 2) : n);
+          for (let k = i; k < endPos; k++) skipMask[k] = 1;
+          i = endPos;
+          continue;
+        }
+        if (ch === '$' && text[i + 1] !== '$' && (i === 0 || text[i - 1] !== '\\')) {
+          const closeIdx = findInlineDollarClose(text, i);
+          if (closeIdx !== -1) {
+            for (let k = i; k < closeIdx + 1; k++) skipMask[k] = 1;
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+        i++;
+      }
+
+      // 2. Line-level formats (# heading, > blockquote)
+      let lineStart = 0;
+      while (lineStart < n) {
+        const nl = text.indexOf('\n', lineStart);
+        if (nl === -1) break;
+        if (!skipMask[lineStart]) {
+          const line = text.slice(lineStart, nl);
+          const hm = line.match(/^[ \t]*(#{1,3})[ \t]+\S/);
+          if (hm) {
+            lineFormats.set(nl, { header: hm[1].length, blockquote: false, codeBlock: false });
+          } else if (/^[ \t]*>[ \t]+\S/.test(line)) {
+            lineFormats.set(nl, { header: 0, blockquote: true, codeBlock: false });
+          }
+        }
+        lineStart = nl + 1;
+      }
+
+      // 3. Inline Markdown (**bold**, ~~strike~~, *italic*) outside math/code
+      let p = 0;
+      while (p < n) {
+        if (skipMask[p] || text[p] === '\n' || text[p] === '\uFFFC') {
+          p++;
+          continue;
+        }
+        if (text[p] === '\\') {
+          p += 2;
+          continue;
+        }
+        if (text[p] === '*' && text[p + 1] === '*') {
+          const nl = text.indexOf('\n', p + 2);
+          const close = text.indexOf('**', p + 2);
+          if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+            let blocked = false;
+            for (let k = p + 2; k < close; k++) {
+              if (text[k] === '\uFFFC') {
+                blocked = true;
+                break;
+              }
+            }
+            if (!blocked) {
+              for (let k = p + 2; k < close; k++) {
+                if (!skipMask[k]) inlineMask[k] |= 1;
+              }
+              p = close + 2;
+              continue;
+            }
+          }
+        }
+        if (text[p] === '~' && text[p + 1] === '~') {
+          const nl = text.indexOf('\n', p + 2);
+          const close = text.indexOf('~~', p + 2);
+          if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+            for (let k = p + 2; k < close; k++) {
+              if (!skipMask[k]) inlineMask[k] |= 8;
+            }
+            p = close + 2;
+            continue;
+          }
+        }
+        if (text[p] === '*' && text[p + 1] !== '*' && text[p + 1] && !/\s/.test(text[p + 1])) {
+          let close = -1;
+          for (let j = p + 2; j < n; j++) {
+            if (text[j] === '\n' || text[j] === '\uFFFC') break;
+            if (skipMask[j]) continue;
+            if (text[j] === '\\') {
+              j++;
+              continue;
+            }
+            if (text[j] === '*' && text[j + 1] !== '*' && !/\s/.test(text[j - 1])) {
+              close = j;
+              break;
+            }
+          }
+          if (close !== -1) {
+            for (let k = p + 1; k < close; k++) {
+              if (!skipMask[k]) inlineMask[k] |= 2;
+            }
+            p = close + 1;
+            continue;
+          }
+        }
+        p++;
+      }
+
+      return { inlineMask, lineFormats };
+    }
+
+    function syncQuillFormatting(ql) {
+      if (isComposing || isSyncing || !ql || !ql.isConnected) return;
+      if (pageDoc.documentElement.dataset.gemComposerMd === '0') return;
+      const rich = ql.closest('rich-textarea');
+      const q = rich && rich.__quill;
+      if (!q || typeof q.getContents !== 'function' || typeof q.formatText !== 'function') return;
+
+      if (q.scroll && q.scroll.whitelist) {
+        for (const fmt of EXTRA_FORMATS) {
+          if (!q.scroll.whitelist[fmt]) q.scroll.whitelist[fmt] = true;
+        }
+      }
+
+      const delta = q.getContents();
+      const ops = (delta && delta.ops) || [];
+      let text = '';
+      const curInline = [];
+      const curLines = new Map();
+
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        const attrs = op.attributes || {};
+        if (typeof op.insert === 'string') {
+          const s = op.insert;
+          let bits = 0;
+          if (attrs.bold) bits |= 1;
+          if (attrs.italic) bits |= 2;
+          if (attrs.code) bits |= 4;
+          if (attrs.strike) bits |= 8;
+          const base = text.length;
+          text += s;
+          for (let k = 0; k < s.length; k++) {
+            curInline.push(bits);
+            if (s[k] === '\n') {
+              curLines.set(base + k, {
+                header: attrs.header || 0,
+                blockquote: Boolean(attrs.blockquote),
+                codeBlock: Boolean(attrs['code-block']),
+                hasList: Boolean(attrs.list),
+              });
+            }
+          }
+        } else {
+          text += '\uFFFC';
+          curInline.push(0);
+        }
+      }
+
+      if (!text || text.length > MAX_LEN) return;
+      const { inlineMask, lineFormats } = computeDesiredFormats(text);
+
+      // Collect minimal inline and line format diffs
+      const inlineOps = [];
+      const bitValues = [1, 2, 4, 8];
+      for (let b = 0; b < 4; b++) {
+        const bit = bitValues[b];
+        const name = INLINE_KEYS[b];
+        let runStart = -1;
+        let runVal = false;
+        for (let idx = 0; idx <= text.length; idx++) {
+          const isNlOrEnd = idx === text.length || text[idx] === '\n' || text[idx] === '\uFFFC';
+          const curHas = !isNlOrEnd && Boolean(curInline[idx] & bit);
+          const wantHas = !isNlOrEnd && Boolean(inlineMask[idx] & bit);
+          const needsChange = !isNlOrEnd && curHas !== wantHas;
+          if (needsChange) {
+            if (runStart === -1) {
+              runStart = idx;
+              runVal = wantHas;
+            } else if (runVal !== wantHas) {
+              inlineOps.push([runStart, idx - runStart, name, runVal]);
+              runStart = idx;
+              runVal = wantHas;
+            }
+          } else if (runStart !== -1) {
+            inlineOps.push([runStart, idx - runStart, name, runVal]);
+            runStart = -1;
+          }
+        }
+      }
+
+      const lineOps = [];
+      for (const [nlIdx, cur] of curLines) {
+        if (cur.hasList) continue;
+        const want = lineFormats.get(nlIdx) || { header: 0, blockquote: false, codeBlock: false };
+        if (cur.codeBlock !== want.codeBlock) {
+          lineOps.push([nlIdx, 'code-block', want.codeBlock]);
+        }
+        if (cur.header !== want.header) {
+          lineOps.push([nlIdx, 'header', want.header || false]);
+        }
+        if (cur.blockquote !== want.blockquote) {
+          lineOps.push([nlIdx, 'blockquote', want.blockquote]);
+        }
+      }
+
+      if (!inlineOps.length && !lineOps.length) return;
+
+      const prevUserOnly = q.history && q.history.options ? q.history.options.userOnly : undefined;
+      isSyncing = true;
+      try {
+        if (q.history && q.history.options) q.history.options.userOnly = true;
+        for (let i = 0; i < inlineOps.length; i++) {
+          const [start, len, name, val] = inlineOps[i];
+          q.formatText(start, len, name, val, 'silent');
+        }
+        for (let i = 0; i < lineOps.length; i++) {
+          const [nlIdx, name, val] = lineOps[i];
+          q.formatLine(nlIdx, 1, name, val, 'silent');
+        }
+      } catch {
+        // Ignore formatting errors if editor state transitioned concurrently.
+      } finally {
+        if (q.history && q.history.options && prevUserOnly !== undefined) {
+          q.history.options.userOnly = prevUserOnly;
+        }
+        isSyncing = false;
+      }
+    }
+
+    function scheduleSync(ql, delay = 50) {
+      if (isComposing || isSyncing) return;
+      if (syncTimer) pageWin.clearTimeout(syncTimer);
+      syncTimer = pageWin.setTimeout(() => {
+        syncTimer = null;
+        syncQuillFormatting(ql);
+      }, delay);
+    }
+
+    const onInput = (e) => {
+      const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+      const ql = t && t.closest && t.closest('div.ql-editor');
+      if (ql) scheduleSync(ql, 50);
+    };
+    const onCompStart = () => {
+      isComposing = true;
+    };
+    const onCompEnd = (e) => {
+      isComposing = false;
+      const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+      const ql = t && t.closest && t.closest('div.ql-editor');
+      if (ql) scheduleSync(ql, 30);
+    };
+
+    pageDoc.addEventListener('input', onInput, true);
+    pageDoc.addEventListener('paste', onInput, true);
+    pageDoc.addEventListener('compositionstart', onCompStart, true);
+    pageDoc.addEventListener('compositionend', onCompEnd, true);
+
+    const initQl = pageDoc.querySelector('div.ql-editor');
+    if (initQl) scheduleSync(initQl, 120);
+
+    const cleanup = () => {
+      if (syncTimer) {
+        pageWin.clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      pageDoc.removeEventListener('input', onInput, true);
+      pageDoc.removeEventListener('paste', onInput, true);
+      pageDoc.removeEventListener('compositionstart', onCompStart, true);
+      pageDoc.removeEventListener('compositionend', onCompEnd, true);
+      if (pageWin.__gemComposerMdCleanup === cleanup) {
+        delete pageWin.__gemComposerMdCleanup;
+      }
+    };
+    pageWin.__gemComposerMdCleanup = cleanup;
+    return cleanup;
+  }
+
   function initGeminiOptimizer() {
     const WIDE_STYLE_ID = '__gem-wide-style';
 
@@ -3307,6 +3791,10 @@
     if (CONFIG.incrementalStreamRender && typeof installGeminiStreamOptimizer === 'function') {
       const stopStreamBoost = installGeminiStreamOptimizer(pageWin);
       if (typeof stopStreamBoost === 'function') cleanups.push(stopStreamBoost);
+    }
+    if (CONFIG.composerMarkdownFormat && typeof installGeminiComposerMarkdown === 'function') {
+      const stopComposerMd = installGeminiComposerMarkdown(pageWin);
+      if (typeof stopComposerMd === 'function') cleanups.push(stopComposerMd);
     }
 
     function buildWideCss() {
@@ -4504,7 +4992,970 @@
     cleanups.push(() => document.removeEventListener('copy', onCopy, true));
   }
 
+  function installComposerEnhancer() {
+    if (!CONFIG.composerMathPopover && !CONFIG.composerMarkdownFormat) return;
+    const POPOVER_ID = '__gem-composer-popover';
+    const POPOVER_STYLE_ID = '__gem-composer-style';
+    const MAX_HIGHLIGHT_CHARS = 15000;
+    const HL_NAMES = ['gem-md-delim', 'gem-md-error'];
+    const SUPPORTS_CSS_HL =
+      CONFIG.composerMarkdownFormat &&
+      typeof CSS !== 'undefined' &&
+      Boolean(CSS.highlights) &&
+      typeof Highlight === 'function';
+    const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const COMPOSER_MACROS = {
+      '\\label': { tokens: [{ text: '\\relax' }], numArgs: 1 },
+      '\u00b7': '\\TextOrMath{\u22c5}{\\cdotp}',
+    };
+
+    ensureStyleTag(
+      POPOVER_STYLE_ID,
+      `
+        #${POPOVER_ID} {
+          position: fixed;
+          z-index: 2147483100;
+          display: none;
+          flex-direction: column;
+          gap: 4px;
+          max-width: min(640px, calc(100vw - 24px));
+          min-width: 72px;
+          padding: 8px 13px;
+          border-radius: 12px;
+          background: rgba(255, 255, 255, 0.96);
+          color: #1f1f1f;
+          border: 1px solid rgba(0, 0, 0, 0.1);
+          box-shadow: 0 8px 26px rgba(0, 0, 0, 0.14);
+          backdrop-filter: blur(12px);
+          -webkit-backdrop-filter: blur(12px);
+          font-family: "Google Sans Text", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-size: 14px;
+          line-height: 1.45;
+          box-sizing: border-box;
+          pointer-events: auto;
+        }
+        #${POPOVER_ID}.dark {
+          background: rgba(32, 34, 38, 0.96);
+          color: #f1f3f4;
+          border-color: rgba(255, 255, 255, 0.14);
+          box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+        }
+        #${POPOVER_ID} .__gem-pop-meta {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 11px;
+          line-height: 1.2;
+          opacity: 0.72;
+          user-select: none;
+        }
+        #${POPOVER_ID} .__gem-pop-badge {
+          padding: 1px 6px;
+          border-radius: 999px;
+          background: rgba(26, 115, 232, 0.12);
+          color: #1a73e8;
+          font-weight: 500;
+        }
+        #${POPOVER_ID}.dark .__gem-pop-badge {
+          background: rgba(138, 180, 248, 0.16);
+          color: #8ab4f8;
+        }
+        #${POPOVER_ID} .__gem-pop-badge.warn {
+          background: rgba(217, 48, 37, 0.12);
+          color: #d93025;
+        }
+        #${POPOVER_ID}.dark .__gem-pop-badge.warn {
+          background: rgba(242, 139, 130, 0.18);
+          color: #f28b82;
+        }
+        #${POPOVER_ID} .__gem-pop-badge.hint {
+          background: rgba(249, 171, 0, 0.16);
+          color: #b06000;
+        }
+        #${POPOVER_ID}.dark .__gem-pop-badge.hint {
+          background: rgba(253, 214, 99, 0.16);
+          color: #fdd663;
+        }
+        #${POPOVER_ID} .__gem-pop-body {
+          max-height: 180px;
+          overflow-x: auto;
+          overflow-y: auto;
+          padding: 2px 0;
+          direction: ltr;
+        }
+        #${POPOVER_ID} .__gem-pop-body .katex-display {
+          margin: 0.2em 0 !important;
+          overflow: visible !important;
+        }
+        #${POPOVER_ID} .__gem-pop-err {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 11.5px;
+          line-height: 1.35;
+          color: #d93025;
+          white-space: pre-wrap;
+          word-break: break-word;
+          border-top: 1px solid rgba(217, 48, 37, 0.2);
+          padding-top: 4px;
+        }
+        #${POPOVER_ID}.dark .__gem-pop-err {
+          color: #f28b82;
+          border-top-color: rgba(242, 139, 130, 0.24);
+        }
+        div.ql-editor h1,
+        div.ql-editor h2,
+        div.ql-editor h3 {
+          font-weight: 600 !important;
+          line-height: 1.35 !important;
+        }
+        div.ql-editor h1 { font-size: 1.3em !important; }
+        div.ql-editor h2 { font-size: 1.18em !important; }
+        div.ql-editor h3 { font-size: 1.08em !important; }
+        div.ql-editor code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Google Sans Code", monospace !important;
+          font-size: 0.88em !important;
+          padding: 0.08em 0.34em !important;
+          border-radius: 4px !important;
+          background: rgba(128, 128, 128, 0.16) !important;
+        }
+        div.ql-editor pre.ql-syntax {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Google Sans Code", monospace !important;
+          font-size: 0.88em !important;
+          line-height: 1.45 !important;
+          padding: 6px 10px !important;
+          margin: 4px 0 !important;
+          border-radius: 8px !important;
+          background: rgba(128, 128, 128, 0.13) !important;
+          color: inherit !important;
+          overflow-x: auto !important;
+        }
+        div.ql-editor blockquote {
+          border-left: 3px solid currentColor !important;
+          padding-left: 0.8em !important;
+          opacity: 0.84 !important;
+        }
+        ::highlight(gem-md-delim) {
+          color: rgba(95, 99, 104, 0.48);
+        }
+        ::highlight(gem-md-error) {
+          text-decoration: underline wavy #d93025;
+        }
+        html.__gem-hl-dark::highlight(gem-md-delim) {
+          color: rgba(189, 193, 198, 0.44);
+        }
+        html.__gem-hl-dark::highlight(gem-md-error) {
+          text-decoration: underline wavy #f28b82;
+        }
+      `
+    );
+
+    const existingPop = document.getElementById(POPOVER_ID);
+    if (existingPop) existingPop.remove();
+
+    const pop = document.createElement('div');
+    pop.id = POPOVER_ID;
+    pop.setAttribute('aria-live', 'polite');
+    const popMeta = document.createElement('div');
+    popMeta.className = '__gem-pop-meta';
+    const popBadge = document.createElement('span');
+    popBadge.className = '__gem-pop-badge';
+    const popHint = document.createElement('span');
+    popHint.className = '__gem-pop-badge hint';
+    popHint.style.display = 'none';
+    popMeta.appendChild(popBadge);
+    popMeta.appendChild(popHint);
+    const popBody = document.createElement('div');
+    popBody.className = '__gem-pop-body';
+    const popErr = document.createElement('div');
+    popErr.className = '__gem-pop-err';
+    popErr.style.display = 'none';
+    pop.appendChild(popMeta);
+    pop.appendChild(popBody);
+    pop.appendChild(popErr);
+    if (CONFIG.composerMathPopover) {
+      (document.body || document.documentElement).appendChild(pop);
+    }
+
+    pop.addEventListener('mousedown', (e) => {
+      // Allow scrolling/selecting inside popover without blurring the active composer.
+      e.preventDefault();
+    });
+
+    let isComposing = false;
+    let updateTimer = null;
+    let dismissedKey = '';
+    let lastRenderedKey = '';
+    let activeEditor = null;
+
+    function clearHighlights() {
+      if (!SUPPORTS_CSS_HL) return;
+      for (const name of HL_NAMES) {
+        CSS.highlights.delete(name);
+      }
+    }
+
+    function hidePopover() {
+      pop.style.display = 'none';
+      lastRenderedKey = '';
+    }
+
+    function isSupportedComposer(el) {
+      if (!(el instanceof Element)) return false;
+      if (el.matches('div.ql-editor')) return true;
+      if (el.tagName === 'TEXTAREA') {
+        if (HOST === 'notebook.google.com') return el.matches('textarea.query-box-input, query-box textarea');
+        if (HOST === 'gemini.google.com') return Boolean(el.closest('user-query, input-container, .input-area-container'));
+      }
+      return false;
+    }
+
+    function getActiveComposer() {
+      const ae = document.activeElement;
+      if (ae instanceof Element) {
+        if (isSupportedComposer(ae)) return ae;
+        const ql = ae.closest('div.ql-editor');
+        if (ql) return ql;
+      }
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const node = sel.focusNode || sel.anchorNode;
+        const el = node && (node.nodeType === 1 ? node : node.parentElement);
+        const ql = el && el.closest('div.ql-editor');
+        if (ql) return ql;
+      }
+      return null;
+    }
+
+    const EDIT_BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE']);
+
+    function extractContentEditableModel(ql) {
+      const segments = [];
+      let text = '';
+      const blocks = [];
+      for (const c of ql.childNodes) {
+        if (c.nodeType === 1 && (c.tagName === 'UL' || c.tagName === 'OL')) {
+          for (const li of c.children) {
+            if (li.nodeType === 1) blocks.push(li);
+          }
+        } else if (c.nodeType === 1 && EDIT_BLOCK_TAGS.has(c.tagName)) {
+          blocks.push(c);
+        }
+      }
+      const roots = blocks.length > 0 ? blocks : [ql];
+
+      for (let b = 0; b < roots.length; b++) {
+        if (b > 0) text += '\n';
+        const walker = document.createTreeWalker(roots[b], NodeFilter.SHOW_TEXT);
+        let tn;
+        while ((tn = walker.nextNode())) {
+          const val = tn.nodeValue || '';
+          const start = text.length;
+          text += val;
+          segments.push({ node: tn, start, end: text.length });
+        }
+      }
+
+      let caret = -1;
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && ql.contains(sel.focusNode || sel.anchorNode)) {
+        const focusNode = sel.focusNode || sel.anchorNode;
+        const focusOffset = sel.focusNode ? sel.focusOffset : sel.anchorOffset;
+        if (focusNode.nodeType === 3) {
+          for (let i = 0; i < segments.length; i++) {
+            if (segments[i].node === focusNode) {
+              caret = segments[i].start + Math.min(focusOffset, segments[i].end - segments[i].start);
+              break;
+            }
+          }
+        } else if (focusNode.nodeType === 1) {
+          // Caret sits on an element boundary (e.g. empty <p><br></p> or end of <p>).
+          const refRange = document.createRange();
+          try {
+            refRange.setStart(focusNode, focusOffset);
+            refRange.collapse(true);
+            for (let i = segments.length - 1; i >= 0; i--) {
+              const s = segments[i];
+              const sr = document.createRange();
+              sr.setStart(s.node, s.end - s.start);
+              sr.collapse(true);
+              if (refRange.compareBoundaryPoints(Range.START_TO_START, sr) >= 0) {
+                caret = s.end;
+                break;
+              }
+            }
+            if (caret === -1) caret = 0;
+          } catch {
+            caret = text.length;
+          }
+        }
+      }
+
+      return { text, segments, caret };
+    }
+
+    function offsetToDomPoint(segments, offset) {
+      let lo = 0;
+      let hi = segments.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const s = segments[mid];
+        if (offset < s.start) {
+          hi = mid - 1;
+        } else if (offset > s.end) {
+          lo = mid + 1;
+        } else {
+          return { node: s.node, offset: offset - s.start };
+        }
+      }
+      if (lo < segments.length) return { node: segments[lo].node, offset: 0 };
+      if (hi >= 0) return { node: segments[hi].node, offset: segments[hi].end - segments[hi].start };
+      return null;
+    }
+
+    function makeDomRange(segments, startOff, endOff) {
+      if (startOff >= endOff || !segments.length) return null;
+      const p1 = offsetToDomPoint(segments, startOff);
+      const p2 = offsetToDomPoint(segments, endOff);
+      if (!p1 || !p2) return null;
+      try {
+        const r = document.createRange();
+        r.setStart(p1.node, p1.offset);
+        r.setEnd(p2.node, p2.offset);
+        return r;
+      } catch {
+        return null;
+      }
+    }
+
+    function scanComposerTokens(text) {
+      const n = text.length;
+      const mathSpans = [];
+      const delimRanges = [];
+      const mathBodyRanges = [];
+      const mathCmdRanges = [];
+      const headingRanges = [];
+      const strongRanges = [];
+      const codeRanges = [];
+      const errorRanges = [];
+
+      const scanMathInternals = (bodyStart, bodyEnd) => {
+        const braceStack = [];
+        for (let k = bodyStart; k < bodyEnd; k++) {
+          const c = text[k];
+          if (c === '\\') {
+            let j = k + 1;
+            while (j < bodyEnd && /[a-zA-Z]/.test(text[j])) j++;
+            if (j > k + 1) {
+              mathCmdRanges.push([k, j]);
+              k = j - 1;
+            } else if (k + 1 < bodyEnd) {
+              k++;
+            }
+            continue;
+          }
+          if (c === '{') {
+            braceStack.push(k);
+          } else if (c === '}') {
+            if (braceStack.length > 0) braceStack.pop();
+            else errorRanges.push([k, k + 1]);
+          }
+        }
+        for (const pos of braceStack) errorRanges.push([pos, pos + 1]);
+      };
+
+      // 1. Scan fenced code blocks, inline code, and math spans left-to-right.
+      const codeMask = [];
+      let i = 0;
+      while (i < n) {
+        const ch = text[i];
+
+        // Fenced code block at start of line
+        if ((i === 0 || text[i - 1] === '\n') && text.startsWith('```', i)) {
+          let tickEnd = i + 3;
+          while (text[tickEnd] === '`') tickEnd++;
+          const fence = text.slice(i, tickEnd);
+          const nlAfter = text.indexOf('\n', tickEnd);
+          if (nlAfter !== -1) {
+            let closePos = text.indexOf(`\n${fence}`, nlAfter);
+            const endPos = closePos !== -1 ? closePos + 1 + fence.length : n;
+            codeRanges.push([i, endPos]);
+            codeMask.push([i, endPos]);
+            delimRanges.push([i, tickEnd]);
+            if (closePos !== -1) delimRanges.push([closePos + 1, endPos]);
+            i = endPos;
+            continue;
+          }
+        }
+
+        // Inline code
+        if (ch === '`') {
+          let tickCount = 1;
+          while (text[i + tickCount] === '`') tickCount++;
+          const delim = '`'.repeat(tickCount);
+          const closeIdx = text.indexOf(delim, i + tickCount);
+          const nlIdx = text.indexOf('\n', i + tickCount);
+          if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+            delimRanges.push([i, i + tickCount]);
+            delimRanges.push([closeIdx, closeIdx + tickCount]);
+            codeRanges.push([i + tickCount, closeIdx]);
+            codeMask.push([i, closeIdx + tickCount]);
+            i = closeIdx + tickCount;
+            continue;
+          }
+          i += tickCount;
+          continue;
+        }
+
+        // Display math $$...$$
+        if (ch === '$' && text[i + 1] === '$' && (i === 0 || text[i - 1] !== '\\')) {
+          const closeIdx = findDisplayMathEnd(text, i, '$$');
+          if (closeIdx !== -1) {
+            const bodyStart = i + 2;
+            const bodyEnd = closeIdx;
+            const spanEnd = closeIdx + 2;
+            delimRanges.push([i, bodyStart]);
+            delimRanges.push([bodyEnd, spanEnd]);
+            if (bodyEnd > bodyStart) {
+              mathBodyRanges.push([bodyStart, bodyEnd]);
+              scanMathInternals(bodyStart, bodyEnd);
+            }
+            mathSpans.push({
+              start: i,
+              end: spanEnd,
+              bodyStart,
+              bodyEnd,
+              displayMode: true,
+              unclosed: false,
+              openTok: '$$',
+            });
+            i = spanEnd;
+            continue;
+          }
+          // Unclosed $$ draft
+          const paraBreak = text.indexOf('\n\n', i + 2);
+          const draftEnd = paraBreak !== -1 ? paraBreak : n;
+          errorRanges.push([i, i + 2]);
+          if (draftEnd > i + 2) {
+            mathBodyRanges.push([i + 2, draftEnd]);
+            scanMathInternals(i + 2, draftEnd);
+          }
+          mathSpans.push({
+            start: i,
+            end: draftEnd,
+            bodyStart: i + 2,
+            bodyEnd: draftEnd,
+            displayMode: true,
+            unclosed: true,
+            openTok: '$$',
+          });
+          i = draftEnd;
+          continue;
+        }
+
+        // \[...\] or \(...\)
+        if (ch === '\\' && (i === 0 || text[i - 1] !== '\\')) {
+          if (text[i + 1] === '[' || text[i + 1] === '(') {
+            const isDisp = text[i + 1] === '[';
+            const openTok = isDisp ? '\\[' : '\\(';
+            const closeTok = isDisp ? '\\]' : '\\)';
+            const closeIdx = isDisp ? findDisplayMathEnd(text, i, '\\]') : text.indexOf('\\)', i + 2);
+            if (closeIdx !== -1) {
+              const bodyStart = i + 2;
+              const bodyEnd = closeIdx;
+              const spanEnd = closeIdx + 2;
+              delimRanges.push([i, bodyStart]);
+              delimRanges.push([bodyEnd, spanEnd]);
+              if (bodyEnd > bodyStart) {
+                mathBodyRanges.push([bodyStart, bodyEnd]);
+                scanMathInternals(bodyStart, bodyEnd);
+              }
+              mathSpans.push({
+                start: i,
+                end: spanEnd,
+                bodyStart,
+                bodyEnd,
+                displayMode: isDisp,
+                unclosed: false,
+                openTok,
+              });
+              i = spanEnd;
+              continue;
+            }
+            const stopBreak = isDisp ? text.indexOf('\n\n', i + 2) : text.indexOf('\n', i + 2);
+            const draftEnd = stopBreak !== -1 ? stopBreak : n;
+            errorRanges.push([i, i + 2]);
+            if (draftEnd > i + 2) {
+              mathBodyRanges.push([i + 2, draftEnd]);
+              scanMathInternals(i + 2, draftEnd);
+            }
+            mathSpans.push({
+              start: i,
+              end: draftEnd,
+              bodyStart: i + 2,
+              bodyEnd: draftEnd,
+              displayMode: isDisp,
+              unclosed: true,
+              openTok,
+            });
+            i = draftEnd;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+
+        // Inline math $...$
+        if (ch === '$' && text[i + 1] !== '$' && (i === 0 || text[i - 1] !== '\\')) {
+          const closeIdx = findClosingInlineDollar(text, i);
+          if (closeIdx !== -1) {
+            const bodyStart = i + 1;
+            const bodyEnd = closeIdx;
+            const spanEnd = closeIdx + 1;
+            delimRanges.push([i, bodyStart]);
+            delimRanges.push([bodyEnd, spanEnd]);
+            if (bodyEnd > bodyStart) {
+              mathBodyRanges.push([bodyStart, bodyEnd]);
+              scanMathInternals(bodyStart, bodyEnd);
+            }
+            mathSpans.push({
+              start: i,
+              end: spanEnd,
+              bodyStart,
+              bodyEnd,
+              displayMode: false,
+              unclosed: false,
+              openTok: '$',
+            });
+            i = spanEnd;
+            continue;
+          }
+          // Unclosed single $: only treat as draft math if followed by LaTeX-like characters on the same line.
+          const nextCh = text[i + 1];
+          if (nextCh && !/\s/.test(nextCh)) {
+            const lineEnd = text.indexOf('\n', i + 1);
+            const draftEnd = lineEnd !== -1 ? lineEnd : n;
+            const body = text.slice(i + 1, draftEnd);
+            if (/[\\^_{}=+\-/*]/.test(body)) {
+              errorRanges.push([i, i + 1]);
+              mathBodyRanges.push([i + 1, draftEnd]);
+              scanMathInternals(i + 1, draftEnd);
+              mathSpans.push({
+                start: i,
+                end: draftEnd,
+                bodyStart: i + 1,
+                bodyEnd: draftEnd,
+                displayMode: false,
+                unclosed: true,
+                openTok: '$',
+              });
+              i = draftEnd;
+              continue;
+            }
+          }
+        }
+
+        i++;
+      }
+
+      // 2. Scan lightweight Markdown tokens outside code & math spans.
+      const excluded = [...codeMask, ...mathSpans.map((m) => [m.start, m.end])].sort((a, b) => a[0] - b[0]);
+      const isExcluded = (pos) => {
+        for (let k = 0; k < excluded.length; k++) {
+          if (pos < excluded[k][0]) return false;
+          if (pos < excluded[k][1]) return true;
+        }
+        return false;
+      };
+
+      // Headings & blockquotes line-by-line
+      let lineStart = 0;
+      while (lineStart <= n) {
+        const nl = text.indexOf('\n', lineStart);
+        const lineEnd = nl === -1 ? n : nl;
+        if (!isExcluded(lineStart)) {
+          const line = text.slice(lineStart, lineEnd);
+          const hm = line.match(/^([ \t]*#{1,6}[ \t]+)(.+)$/);
+          if (hm) {
+            delimRanges.push([lineStart, lineStart + hm[1].length]);
+            headingRanges.push([lineStart + hm[1].length, lineEnd]);
+          } else {
+            const bm = line.match(/^([ \t]*>[ \t]?)/);
+            if (bm) delimRanges.push([lineStart, lineStart + bm[1].length]);
+          }
+        }
+        if (nl === -1) break;
+        lineStart = nl + 1;
+      }
+
+      // **bold**, ~~strike~~, *italic* delimiters
+      let p = 0;
+      while (p < n - 2) {
+        if (isExcluded(p)) {
+          p++;
+          continue;
+        }
+        if (text[p] === '\\') {
+          p += 2;
+          continue;
+        }
+        if (text[p] === '*' && text[p + 1] === '*') {
+          const close = text.indexOf('**', p + 2);
+          const nl = text.indexOf('\n', p + 2);
+          if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+            delimRanges.push([p, p + 2]);
+            delimRanges.push([close, close + 2]);
+            p = close + 2;
+            continue;
+          }
+        }
+        if (text[p] === '~' && text[p + 1] === '~') {
+          const close = text.indexOf('~~', p + 2);
+          const nl = text.indexOf('\n', p + 2);
+          if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+            delimRanges.push([p, p + 2]);
+            delimRanges.push([close, close + 2]);
+            p = close + 2;
+            continue;
+          }
+        }
+        if (text[p] === '*' && text[p + 1] !== '*' && text[p + 1] && !/\s/.test(text[p + 1])) {
+          let close = -1;
+          for (let j = p + 2; j < n; j++) {
+            if (text[j] === '\n' || isExcluded(j)) break;
+            if (text[j] === '\\') {
+              j++;
+              continue;
+            }
+            if (text[j] === '*' && text[j + 1] !== '*' && !/\s/.test(text[j - 1])) {
+              close = j;
+              break;
+            }
+          }
+          if (close !== -1) {
+            delimRanges.push([p, p + 1]);
+            delimRanges.push([close, close + 1]);
+            p = close + 1;
+            continue;
+          }
+        }
+        p++;
+      }
+
+      return {
+        mathSpans,
+        delimRanges,
+        errorRanges,
+      };
+    }
+
+    function applyCssHighlights(segments, tokens) {
+      if (!SUPPORTS_CSS_HL) return;
+      document.documentElement.classList.toggle('__gem-hl-dark', isDarkTheme());
+      const groups = [
+        ['gem-md-delim', tokens.delimRanges],
+        ['gem-md-error', tokens.errorRanges],
+      ];
+      for (const [name, pairs] of groups) {
+        if (!pairs.length) {
+          CSS.highlights.delete(name);
+          continue;
+        }
+        const ranges = [];
+        for (let i = 0; i < pairs.length; i++) {
+          const r = makeDomRange(segments, pairs[i][0], pairs[i][1]);
+          if (r) ranges.push(r);
+        }
+        if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges));
+        else CSS.highlights.delete(name);
+      }
+    }
+
+    function renderPopoverFormula(tex, displayMode) {
+      const target = document.createElement('span');
+      target.setAttribute('data-math', tex);
+      if (displayMode) target.setAttribute('data-math-block', 'true');
+
+      const directKatex =
+        (pageWin && pageWin.katex && typeof pageWin.katex.render === 'function' && pageWin.katex) ||
+        (globalThis.katex && typeof globalThis.katex.render === 'function' && globalThis.katex);
+      if (directKatex) {
+        try {
+          directKatex.render(tex, target, {
+            displayMode,
+            throwOnError: true,
+            output: 'html',
+            macros: COMPOSER_MACROS,
+          });
+          return { el: target, ok: true, err: '', hint: '' };
+        } catch (err) {
+          const errMsg = err && err.message ? String(err.message).replace(/^KaTeX parse error:\s*/i, '') : 'LaTeX syntax error';
+          if (typeof gemRepairFailedKatexTex === 'function') {
+            const repaired = gemRepairFailedKatexTex(tex);
+            if (repaired && repaired !== tex) {
+              const probe = document.createElement('span');
+              try {
+                directKatex.render(repaired, probe, {
+                  displayMode,
+                  throwOnError: true,
+                  output: 'html',
+                  macros: COMPOSER_MACROS,
+                });
+                return { el: probe, ok: true, err: '', hint: '已自動相容雙重上下標' };
+              } catch {
+                // Fall through to error preview.
+              }
+            }
+          }
+          try {
+            directKatex.render(tex, target, {
+              displayMode,
+              throwOnError: false,
+              output: 'html',
+              errorColor: '#d93025',
+              macros: COMPOSER_MACROS,
+            });
+          } catch {
+            target.textContent = tex;
+          }
+          return { el: target, ok: true, err: errMsg, hint: '' };
+        }
+      }
+
+      popBody.replaceChildren(target);
+      target.dispatchEvent(new CustomEvent('__gem-composer-render-math', { bubbles: true }));
+      if (target.dataset.gemMathOk !== '1') {
+        return { el: null, ok: false, err: '', hint: '' };
+      }
+      return {
+        el: target,
+        ok: true,
+        err: target.dataset.gemMathErr || '',
+        hint: target.dataset.gemMathHint || '',
+      };
+    }
+
+    function positionPopover(editor) {
+      const box =
+        editor.closest('div.input-area-container, input-container, .query-box-input-wrapper, query-box, user-query') ||
+        editor;
+      const boxRect = box.getBoundingClientRect();
+      const edRect = editor.getBoundingClientRect();
+      let anchorX = edRect.left + Math.min(48, edRect.width * 0.2);
+
+      if (editor.tagName !== 'TEXTAREA') {
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0) {
+          const cr = sel.getRangeAt(0).getBoundingClientRect();
+          if (cr && (cr.left > 0 || cr.top > 0)) {
+            anchorX = cr.left;
+          }
+        }
+      }
+
+      const popW = pop.offsetWidth || 260;
+      const popH = pop.offsetHeight || 64;
+      const winW = document.documentElement.clientWidth || window.innerWidth || 1024;
+      const left = Math.max(12, Math.min(winW - popW - 12, Math.round(anchorX - Math.min(60, popW * 0.2))));
+      const topAnchor = Math.min(boxRect.top, edRect.top);
+      const top = Math.max(12, Math.round(topAnchor - popH - 10));
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+    }
+
+    function updateComposerUI() {
+      updateTimer = null;
+      if (isComposing) return;
+
+      const editor = getActiveComposer();
+      if (!editor || !editor.isConnected) {
+        activeEditor = null;
+        clearHighlights();
+        hidePopover();
+        return;
+      }
+      activeEditor = editor;
+
+      let text = '';
+      let segments = null;
+      let caret = -1;
+      if (editor.tagName === 'TEXTAREA') {
+        text = editor.value || '';
+        caret = typeof editor.selectionStart === 'number' ? editor.selectionStart : -1;
+        clearHighlights();
+      } else {
+        const model = extractContentEditableModel(editor);
+        text = model.text;
+        segments = model.segments;
+        caret = model.caret;
+      }
+
+      if (!text || text.length > MAX_HIGHLIGHT_CHARS) {
+        clearHighlights();
+        hidePopover();
+        return;
+      }
+
+      const tokens = scanComposerTokens(text);
+      if (segments) {
+        applyCssHighlights(segments, tokens);
+      }
+
+      if (!CONFIG.composerMathPopover || caret < 0) {
+        hidePopover();
+        return;
+      }
+
+      let activeMath = null;
+      for (let i = 0; i < tokens.mathSpans.length; i++) {
+        const m = tokens.mathSpans[i];
+        // Trigger when caret is inside the formula or touching its closing delimiter.
+        if (caret > m.start && caret <= m.end) {
+          activeMath = m;
+          break;
+        }
+      }
+
+      if (!activeMath) {
+        dismissedKey = '';
+        hidePopover();
+        return;
+      }
+
+      const rawTex = text.slice(activeMath.bodyStart, activeMath.bodyEnd).trim();
+      if (!rawTex) {
+        hidePopover();
+        return;
+      }
+
+      const key = `${activeMath.displayMode ? 'D' : 'I'}|${activeMath.unclosed ? 'U' : 'C'}|${rawTex}`;
+      if (key === dismissedKey) {
+        hidePopover();
+        return;
+      }
+
+      pop.classList.toggle('dark', isDarkTheme());
+      if (key !== lastRenderedKey) {
+        const rendered = renderPopoverFormula(rawTex, activeMath.displayMode);
+        if (!rendered.ok) {
+          hidePopover();
+          return;
+        }
+        if (rendered.el && rendered.el.parentNode !== popBody) {
+          popBody.replaceChildren(rendered.el);
+        }
+        markTaggedKatex(popBody);
+
+        if (activeMath.unclosed) {
+          popBadge.textContent = `未閉合 ${activeMath.openTok}`;
+          popBadge.className = '__gem-pop-badge warn';
+        } else {
+          popBadge.textContent = activeMath.displayMode ? '區塊公式' : '行內公式';
+          popBadge.className = '__gem-pop-badge';
+        }
+
+        if (rendered.hint) {
+          popHint.textContent = rendered.hint;
+          popHint.style.display = '';
+        } else {
+          popHint.style.display = 'none';
+        }
+
+        if (rendered.err) {
+          popErr.textContent = rendered.err;
+          popErr.style.display = '';
+        } else {
+          popErr.style.display = 'none';
+        }
+        lastRenderedKey = key;
+      }
+
+      pop.style.display = 'flex';
+      positionPopover(editor);
+    }
+
+    function scheduleComposerUpdate(delay = 45) {
+      if (isComposing) return;
+      if (updateTimer) clearTimeout(updateTimer);
+      updateTimer = setTimeout(updateComposerUI, delay);
+    }
+
+    const onInput = (e) => {
+      const t = e.target instanceof Element ? e.target : null;
+      if (!t || (!isSupportedComposer(t) && !t.closest('div.ql-editor'))) return;
+      dismissedKey = '';
+      scheduleComposerUpdate(45);
+    };
+    const onSelectionChange = () => {
+      if (!getActiveComposer()) {
+        if (pop.style.display !== 'none') hidePopover();
+        return;
+      }
+      scheduleComposerUpdate(35);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && pop.style.display !== 'none') {
+        dismissedKey = lastRenderedKey;
+        hidePopover();
+      }
+    };
+    const onFocusIn = (e) => {
+      const t = e.target instanceof Element ? e.target : null;
+      if (t && (isSupportedComposer(t) || t.closest('div.ql-editor'))) {
+        scheduleComposerUpdate(30);
+      }
+    };
+    const onFocusOut = () => {
+      setTimeout(() => {
+        if (!getActiveComposer()) {
+          hidePopover();
+        }
+      }, 60);
+    };
+    const onCompStart = () => {
+      isComposing = true;
+    };
+    const onCompEnd = () => {
+      isComposing = false;
+      scheduleComposerUpdate(30);
+    };
+    const onResizeOrScroll = () => {
+      if (pop.style.display !== 'none' && activeEditor && activeEditor.isConnected) {
+        positionPopover(activeEditor);
+      }
+    };
+
+    document.addEventListener('input', onInput, true);
+    document.addEventListener('selectionchange', onSelectionChange, true);
+    document.addEventListener('keyup', onSelectionChange, true);
+    document.addEventListener('mouseup', onSelectionChange, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('focusout', onFocusOut, true);
+    document.addEventListener('compositionstart', onCompStart, true);
+    document.addEventListener('compositionend', onCompEnd, true);
+    window.addEventListener('resize', onResizeOrScroll, { passive: true });
+    window.addEventListener('scroll', onResizeOrScroll, { passive: true, capture: true });
+
+    cleanups.push(() => {
+      if (updateTimer) clearTimeout(updateTimer);
+      document.removeEventListener('input', onInput, true);
+      document.removeEventListener('selectionchange', onSelectionChange, true);
+      document.removeEventListener('keyup', onSelectionChange, true);
+      document.removeEventListener('mouseup', onSelectionChange, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('focusout', onFocusOut, true);
+      document.removeEventListener('compositionstart', onCompStart, true);
+      document.removeEventListener('compositionend', onCompEnd, true);
+      window.removeEventListener('resize', onResizeOrScroll);
+      window.removeEventListener('scroll', onResizeOrScroll, true);
+      clearHighlights();
+      document.documentElement.classList.remove('__gem-hl-dark');
+      pop.remove();
+    });
+  }
+
   installFormulaCopyFix();
+  installComposerEnhancer();
 
   if (HOST === 'gemini.google.com') {
     initGeminiOptimizer();

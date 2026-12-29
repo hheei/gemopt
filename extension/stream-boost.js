@@ -1057,13 +1057,497 @@ function installNotebookMathBridge(pageWin) {
   return cleanup;
 }
 
+function installComposerMathBridge(pageWin) {
+  if (!pageWin || typeof pageWin !== 'object') return null;
+  if (typeof pageWin.__gemComposerMathBridgeCleanup === 'function') {
+    try {
+      pageWin.__gemComposerMathBridgeCleanup();
+    } catch {
+      // Ignore stale cleanup error.
+    }
+  }
+
+  const pageDoc = pageWin.document || document;
+  const MACROS = {
+    '\\label': { tokens: [{ text: '\\relax' }], numArgs: 1 },
+    '\u00b7': '\\TextOrMath{\u22c5}{\\cdotp}',
+  };
+
+  function onComposerRenderMath(ev) {
+    const target = ev && ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    const tex = target.getAttribute('data-math');
+    if (tex === null) return;
+    const katexObj = pageWin.katex;
+    if (!katexObj || typeof katexObj.render !== 'function') return;
+    const displayMode = target.getAttribute('data-math-block') === 'true';
+    delete target.dataset.gemMathErr;
+    delete target.dataset.gemMathHint;
+
+    try {
+      katexObj.render(tex, target, {
+        displayMode,
+        throwOnError: true,
+        output: 'html',
+        macros: MACROS,
+      });
+      target.dataset.gemMathOk = '1';
+      return;
+    } catch (err) {
+      const errMsg = err && err.message ? String(err.message).replace(/^KaTeX parse error:\s*/i, '') : 'LaTeX syntax error';
+      const repaired = gemRepairFailedKatexTex(tex);
+      if (repaired && repaired !== tex) {
+        const probe = pageDoc.createElement('span');
+        try {
+          katexObj.render(repaired, probe, {
+            displayMode,
+            throwOnError: true,
+            output: 'html',
+            macros: MACROS,
+          });
+          target.textContent = '';
+          while (probe.firstChild) target.appendChild(probe.firstChild);
+          target.dataset.gemMathOk = '1';
+          target.dataset.gemMathHint = '已自動相容雙重上下標';
+          return;
+        } catch {
+          // Fall through to error preview.
+        }
+      }
+      try {
+        katexObj.render(tex, target, {
+          displayMode,
+          throwOnError: false,
+          output: 'html',
+          errorColor: '#d93025',
+          macros: MACROS,
+        });
+      } catch {
+        target.textContent = tex;
+      }
+      target.dataset.gemMathOk = '1';
+      target.dataset.gemMathErr = errMsg;
+    }
+  }
+
+  pageDoc.addEventListener('__gem-composer-render-math', onComposerRenderMath, true);
+  const cleanup = () => {
+    pageDoc.removeEventListener('__gem-composer-render-math', onComposerRenderMath, true);
+    if (pageWin.__gemComposerMathBridgeCleanup === cleanup) {
+      delete pageWin.__gemComposerMathBridgeCleanup;
+    }
+  };
+  pageWin.__gemComposerMathBridgeCleanup = cleanup;
+  return cleanup;
+}
+
+function installGeminiComposerMarkdown(pageWin) {
+  if (!pageWin || typeof pageWin !== 'object') return null;
+  if (typeof pageWin.__gemComposerMdCleanup === 'function') {
+    try {
+      pageWin.__gemComposerMdCleanup();
+    } catch {
+      // Ignore stale cleanup error.
+    }
+  }
+
+  const pageDoc = pageWin.document || document;
+  const EXTRA_FORMATS = ['italic', 'code', 'strike', 'header', 'blockquote', 'code-block'];
+  const INLINE_KEYS = ['bold', 'italic', 'code', 'strike'];
+  const MAX_LEN = 15000;
+  let isComposing = false;
+  let isSyncing = false;
+  let syncTimer = null;
+
+  function findInlineDollarClose(str, openIdx) {
+    const n = str.length;
+    if (openIdx + 1 >= n) return -1;
+    const nextCh = str[openIdx + 1];
+    if (nextCh === '$' || nextCh === ' ' || nextCh === '\t' || nextCh === '\n' || nextCh === '\r') return -1;
+    for (let i = openIdx + 1; i < n; i++) {
+      const ch = str[i];
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '\n' && str[i + 1] === '\n') return -1;
+      if (ch === '$') {
+        if (str[i + 1] === '$') return -1;
+        const prevCh = str[i - 1];
+        if (prevCh === ' ' || prevCh === '\t' || prevCh === '\n' || prevCh === '\r') continue;
+        const afterCh = str[i + 1];
+        if (afterCh && afterCh >= '0' && afterCh <= '9') continue;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function findDisplayClose(str, openIdx, closeTok) {
+    const n = str.length;
+    for (let i = openIdx + 2; i <= n - 2; i++) {
+      if (str[i] === '\\' && closeTok === '$$') {
+        i++;
+        continue;
+      }
+      if (str.startsWith(closeTok, i)) {
+        if (closeTok === '\\]' && i > 0 && str[i - 1] === '\\') continue;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function computeDesiredFormats(text) {
+    const n = text.length;
+    const inlineMask = new Uint8Array(n); // bit 1: bold, 2: italic, 4: code, 8: strike
+    const skipMask = new Uint8Array(n); // 1 = math or fenced code (do not format markdown inside)
+    const lineFormats = new Map(); // newlineIndex -> { header: 0|1|2|3, blockquote: boolean, codeBlock: boolean }
+
+    // 1. Mark fenced code blocks, inline code, and math spans
+    let i = 0;
+    while (i < n) {
+      const ch = text[i];
+      if ((i === 0 || text[i - 1] === '\n') && /^[ \t]*```/.test(text.slice(i, i + 16))) {
+        let fenceStart = i;
+        while (text[fenceStart] === ' ' || text[fenceStart] === '\t') fenceStart++;
+        let tickEnd = fenceStart + 3;
+        while (text[tickEnd] === '`') tickEnd++;
+        const fence = text.slice(fenceStart, tickEnd);
+        const nlAfter = text.indexOf('\n', tickEnd);
+        if (nlAfter !== -1) {
+          let searchFrom = nlAfter;
+          let closeLineEnd = -1;
+          while (searchFrom < n) {
+            const nextNl = text.indexOf('\n', searchFrom + 1);
+            const lineSlice = text.slice(searchFrom + 1, nextNl === -1 ? n : nextNl);
+            const trimmedLine = lineSlice.trim();
+            if (trimmedLine.startsWith(fence) && /^`+$/.test(trimmedLine) && trimmedLine.length >= fence.length) {
+              closeLineEnd = nextNl === -1 ? n : nextNl + 1;
+              break;
+            }
+            if (nextNl === -1) break;
+            searchFrom = nextNl;
+          }
+          const endPos = closeLineEnd !== -1 ? closeLineEnd : n;
+          for (let k = i; k < endPos; k++) {
+            skipMask[k] = 1;
+            if (text[k] === '\n') {
+              lineFormats.set(k, { header: 0, blockquote: false, codeBlock: true });
+            }
+          }
+          i = endPos;
+          continue;
+        }
+      }
+      if (ch === '`') {
+        let tickCount = 1;
+        while (text[i + tickCount] === '`') tickCount++;
+        const delim = '`'.repeat(tickCount);
+        const closeIdx = text.indexOf(delim, i + tickCount);
+        const nlIdx = text.indexOf('\n', i + tickCount);
+        if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+          for (let k = i + tickCount; k < closeIdx; k++) inlineMask[k] |= 4;
+          for (let k = i; k < closeIdx + tickCount; k++) skipMask[k] = 1;
+          i = closeIdx + tickCount;
+          continue;
+        }
+        i += tickCount;
+        continue;
+      }
+      if (ch === '$' && text[i + 1] === '$' && (i === 0 || text[i - 1] !== '\\')) {
+        const closeIdx = findDisplayClose(text, i, '$$');
+        const endPos = closeIdx !== -1 ? closeIdx + 2 : (text.indexOf('\n\n', i + 2) !== -1 ? text.indexOf('\n\n', i + 2) : n);
+        for (let k = i; k < endPos; k++) skipMask[k] = 1;
+        i = endPos;
+        continue;
+      }
+      if (ch === '\\' && (i === 0 || text[i - 1] !== '\\') && (text[i + 1] === '[' || text[i + 1] === '(')) {
+        const isDisp = text[i + 1] === '[';
+        const closeIdx = isDisp ? findDisplayClose(text, i, '\\]') : text.indexOf('\\)', i + 2);
+        const endPos = closeIdx !== -1 ? closeIdx + 2 : (text.indexOf(isDisp ? '\n\n' : '\n', i + 2) !== -1 ? text.indexOf(isDisp ? '\n\n' : '\n', i + 2) : n);
+        for (let k = i; k < endPos; k++) skipMask[k] = 1;
+        i = endPos;
+        continue;
+      }
+      if (ch === '$' && text[i + 1] !== '$' && (i === 0 || text[i - 1] !== '\\')) {
+        const closeIdx = findInlineDollarClose(text, i);
+        if (closeIdx !== -1) {
+          for (let k = i; k < closeIdx + 1; k++) skipMask[k] = 1;
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      i++;
+    }
+
+    // 2. Line-level formats (# heading, > blockquote)
+    let lineStart = 0;
+    while (lineStart < n) {
+      const nl = text.indexOf('\n', lineStart);
+      if (nl === -1) break;
+      if (!skipMask[lineStart]) {
+        const line = text.slice(lineStart, nl);
+        const hm = line.match(/^[ \t]*(#{1,3})[ \t]+\S/);
+        if (hm) {
+          lineFormats.set(nl, { header: hm[1].length, blockquote: false, codeBlock: false });
+        } else if (/^[ \t]*>[ \t]+\S/.test(line)) {
+          lineFormats.set(nl, { header: 0, blockquote: true, codeBlock: false });
+        }
+      }
+      lineStart = nl + 1;
+    }
+
+    // 3. Inline Markdown (**bold**, ~~strike~~, *italic*) outside math/code
+    let p = 0;
+    while (p < n) {
+      if (skipMask[p] || text[p] === '\n' || text[p] === '\uFFFC') {
+        p++;
+        continue;
+      }
+      if (text[p] === '\\') {
+        p += 2;
+        continue;
+      }
+      if (text[p] === '*' && text[p + 1] === '*') {
+        const nl = text.indexOf('\n', p + 2);
+        const close = text.indexOf('**', p + 2);
+        if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+          let blocked = false;
+          for (let k = p + 2; k < close; k++) {
+            if (text[k] === '\uFFFC') {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked) {
+            for (let k = p + 2; k < close; k++) {
+              if (!skipMask[k]) inlineMask[k] |= 1;
+            }
+            p = close + 2;
+            continue;
+          }
+        }
+      }
+      if (text[p] === '~' && text[p + 1] === '~') {
+        const nl = text.indexOf('\n', p + 2);
+        const close = text.indexOf('~~', p + 2);
+        if (close !== -1 && (nl === -1 || close < nl) && close > p + 2 && !/\s/.test(text[p + 2]) && !/\s/.test(text[close - 1])) {
+          for (let k = p + 2; k < close; k++) {
+            if (!skipMask[k]) inlineMask[k] |= 8;
+          }
+          p = close + 2;
+          continue;
+        }
+      }
+      if (text[p] === '*' && text[p + 1] !== '*' && text[p + 1] && !/\s/.test(text[p + 1])) {
+        let close = -1;
+        for (let j = p + 2; j < n; j++) {
+          if (text[j] === '\n' || text[j] === '\uFFFC') break;
+          if (skipMask[j]) continue;
+          if (text[j] === '\\') {
+            j++;
+            continue;
+          }
+          if (text[j] === '*' && text[j + 1] !== '*' && !/\s/.test(text[j - 1])) {
+            close = j;
+            break;
+          }
+        }
+        if (close !== -1) {
+          for (let k = p + 1; k < close; k++) {
+            if (!skipMask[k]) inlineMask[k] |= 2;
+          }
+          p = close + 1;
+          continue;
+        }
+      }
+      p++;
+    }
+
+    return { inlineMask, lineFormats };
+  }
+
+  function syncQuillFormatting(ql) {
+    if (isComposing || isSyncing || !ql || !ql.isConnected) return;
+    if (pageDoc.documentElement.dataset.gemComposerMd === '0') return;
+    const rich = ql.closest('rich-textarea');
+    const q = rich && rich.__quill;
+    if (!q || typeof q.getContents !== 'function' || typeof q.formatText !== 'function') return;
+
+    if (q.scroll && q.scroll.whitelist) {
+      for (const fmt of EXTRA_FORMATS) {
+        if (!q.scroll.whitelist[fmt]) q.scroll.whitelist[fmt] = true;
+      }
+    }
+
+    const delta = q.getContents();
+    const ops = (delta && delta.ops) || [];
+    let text = '';
+    const curInline = [];
+    const curLines = new Map();
+
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      const attrs = op.attributes || {};
+      if (typeof op.insert === 'string') {
+        const s = op.insert;
+        let bits = 0;
+        if (attrs.bold) bits |= 1;
+        if (attrs.italic) bits |= 2;
+        if (attrs.code) bits |= 4;
+        if (attrs.strike) bits |= 8;
+        const base = text.length;
+        text += s;
+        for (let k = 0; k < s.length; k++) {
+          curInline.push(bits);
+          if (s[k] === '\n') {
+            curLines.set(base + k, {
+              header: attrs.header || 0,
+              blockquote: Boolean(attrs.blockquote),
+              codeBlock: Boolean(attrs['code-block']),
+              hasList: Boolean(attrs.list),
+            });
+          }
+        }
+      } else {
+        text += '\uFFFC';
+        curInline.push(0);
+      }
+    }
+
+    if (!text || text.length > MAX_LEN) return;
+    const { inlineMask, lineFormats } = computeDesiredFormats(text);
+
+    // Collect minimal inline and line format diffs
+    const inlineOps = [];
+    const bitValues = [1, 2, 4, 8];
+    for (let b = 0; b < 4; b++) {
+      const bit = bitValues[b];
+      const name = INLINE_KEYS[b];
+      let runStart = -1;
+      let runVal = false;
+      for (let idx = 0; idx <= text.length; idx++) {
+        const isNlOrEnd = idx === text.length || text[idx] === '\n' || text[idx] === '\uFFFC';
+        const curHas = !isNlOrEnd && Boolean(curInline[idx] & bit);
+        const wantHas = !isNlOrEnd && Boolean(inlineMask[idx] & bit);
+        const needsChange = !isNlOrEnd && curHas !== wantHas;
+        if (needsChange) {
+          if (runStart === -1) {
+            runStart = idx;
+            runVal = wantHas;
+          } else if (runVal !== wantHas) {
+            inlineOps.push([runStart, idx - runStart, name, runVal]);
+            runStart = idx;
+            runVal = wantHas;
+          }
+        } else if (runStart !== -1) {
+          inlineOps.push([runStart, idx - runStart, name, runVal]);
+          runStart = -1;
+        }
+      }
+    }
+
+    const lineOps = [];
+    for (const [nlIdx, cur] of curLines) {
+      if (cur.hasList) continue;
+      const want = lineFormats.get(nlIdx) || { header: 0, blockquote: false, codeBlock: false };
+      if (cur.codeBlock !== want.codeBlock) {
+        lineOps.push([nlIdx, 'code-block', want.codeBlock]);
+      }
+      if (cur.header !== want.header) {
+        lineOps.push([nlIdx, 'header', want.header || false]);
+      }
+      if (cur.blockquote !== want.blockquote) {
+        lineOps.push([nlIdx, 'blockquote', want.blockquote]);
+      }
+    }
+
+    if (!inlineOps.length && !lineOps.length) return;
+
+    const prevUserOnly = q.history && q.history.options ? q.history.options.userOnly : undefined;
+    isSyncing = true;
+    try {
+      if (q.history && q.history.options) q.history.options.userOnly = true;
+      for (let i = 0; i < inlineOps.length; i++) {
+        const [start, len, name, val] = inlineOps[i];
+        q.formatText(start, len, name, val, 'silent');
+      }
+      for (let i = 0; i < lineOps.length; i++) {
+        const [nlIdx, name, val] = lineOps[i];
+        q.formatLine(nlIdx, 1, name, val, 'silent');
+      }
+    } catch {
+      // Ignore formatting errors if editor state transitioned concurrently.
+    } finally {
+      if (q.history && q.history.options && prevUserOnly !== undefined) {
+        q.history.options.userOnly = prevUserOnly;
+      }
+      isSyncing = false;
+    }
+  }
+
+  function scheduleSync(ql, delay = 50) {
+    if (isComposing || isSyncing) return;
+    if (syncTimer) pageWin.clearTimeout(syncTimer);
+    syncTimer = pageWin.setTimeout(() => {
+      syncTimer = null;
+      syncQuillFormatting(ql);
+    }, delay);
+  }
+
+  const onInput = (e) => {
+    const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+    const ql = t && t.closest && t.closest('div.ql-editor');
+    if (ql) scheduleSync(ql, 50);
+  };
+  const onCompStart = () => {
+    isComposing = true;
+  };
+  const onCompEnd = (e) => {
+    isComposing = false;
+    const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+    const ql = t && t.closest && t.closest('div.ql-editor');
+    if (ql) scheduleSync(ql, 30);
+  };
+
+  pageDoc.addEventListener('input', onInput, true);
+  pageDoc.addEventListener('paste', onInput, true);
+  pageDoc.addEventListener('compositionstart', onCompStart, true);
+  pageDoc.addEventListener('compositionend', onCompEnd, true);
+
+  const initQl = pageDoc.querySelector('div.ql-editor');
+  if (initQl) scheduleSync(initQl, 120);
+
+  const cleanup = () => {
+    if (syncTimer) {
+      pageWin.clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+    pageDoc.removeEventListener('input', onInput, true);
+    pageDoc.removeEventListener('paste', onInput, true);
+    pageDoc.removeEventListener('compositionstart', onCompStart, true);
+    pageDoc.removeEventListener('compositionend', onCompEnd, true);
+    if (pageWin.__gemComposerMdCleanup === cleanup) {
+      delete pageWin.__gemComposerMdCleanup;
+    }
+  };
+  pageWin.__gemComposerMdCleanup = cleanup;
+  return cleanup;
+}
+
 // __GEM_STREAM_BOOST_AUTOBOOT__
 if (typeof window !== 'undefined' && window.location) {
   if (window.location.hostname === 'gemini.google.com') {
     if (document.documentElement.dataset.gemStreamBoost !== '0') {
       installGeminiStreamOptimizer(window);
     }
+    installComposerMathBridge(window);
+    if (document.documentElement.dataset.gemComposerMd !== '0') {
+      installGeminiComposerMarkdown(window);
+    }
   } else if (window.location.hostname === 'notebook.google.com') {
     installNotebookMathBridge(window);
+    installComposerMathBridge(window);
   }
 }

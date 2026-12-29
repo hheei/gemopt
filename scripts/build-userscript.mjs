@@ -60,7 +60,7 @@ function generateUserscript() {
 
   const header = buildUserscriptHeader(manifest);
   const embeddedStreamBoost = extractStreamBoostFn(streamBoostSource);
-  const body = contentSource.replace(EMBED_MARKER, embeddedStreamBoost);
+  const body = contentSource.replace(EMBED_MARKER, () => embeddedStreamBoost);
   return `${header}${body.trimEnd()}\n`;
 }
 
