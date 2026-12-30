@@ -37,7 +37,7 @@
     fixPartialFormulaCopy: true,
     // 自動渲染使用者對話氣泡內的 LaTeX 與 Markdown 語法（不影響原始編輯與複製）
     renderUserBubbleMarkdown: true,
-    // 在輸入框內打字時，游標進入公式自動在上方浮出單公式即時預覽氣泡（含語法錯誤提示）
+    // 在輸入框內打字或滑鼠懸停公式時，自動在上方浮出單公式即時預覽氣泡（支援游標與 hover 觸發，含語法錯誤提示）
     composerMathPopover: true,
     // 在 Gemini 輸入框內即時套用真正的 Markdown 格式（粗體、斜體、行內碼、刪除線、標題、引用）並柔化語法符號
     composerMarkdownFormat: true,
@@ -2264,10 +2264,6 @@
         div.ql-editor.textarea {
           contain: layout style !important;
         }
-        div.ql-editor.textarea > p {
-          content-visibility: auto;
-          contain-intrinsic-size: auto 24px;
-        }
         deep-research-immersive-panel,
         immersive-panel,
         code-immersive-panel,
@@ -3446,12 +3442,14 @@
     const POPOVER_ID = '__gem-composer-popover';
     const POPOVER_STYLE_ID = '__gem-composer-style';
     const MAX_HIGHLIGHT_CHARS = 15000;
+    const MAX_MATH_SCAN_CHARS = 50000;
     const HL_NAMES = ['gem-md-delim', 'gem-md-error'];
     const SUPPORTS_CSS_HL =
       CONFIG.composerMarkdownFormat &&
       typeof CSS !== 'undefined' &&
       Boolean(CSS.highlights) &&
       typeof Highlight === 'function';
+    const SUPPORTS_STATIC_RANGE = typeof StaticRange === 'function';
     const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     const COMPOSER_MACROS = {
       '\\label': { tokens: [{ text: '\\relax' }], numArgs: 1 },
@@ -3582,16 +3580,16 @@
           padding-left: 0.8em !important;
           opacity: 0.84 !important;
         }
-        ::highlight(gem-md-delim) {
+        div.ql-editor::highlight(gem-md-delim) {
           color: rgba(95, 99, 104, 0.48);
         }
-        ::highlight(gem-md-error) {
+        div.ql-editor::highlight(gem-md-error) {
           text-decoration: underline wavy #d93025;
         }
-        html.__gem-hl-dark::highlight(gem-md-delim) {
+        div.ql-editor.__gem-hl-dark::highlight(gem-md-delim) {
           color: rgba(189, 193, 198, 0.44);
         }
-        html.__gem-hl-dark::highlight(gem-md-error) {
+        div.ql-editor.__gem-hl-dark::highlight(gem-md-error) {
           text-decoration: underline wavy #f28b82;
         }
       `
@@ -3630,10 +3628,39 @@
     });
 
     let isComposing = false;
-    let updateTimer = null;
+    let modelTimer = null;
+    let caretRaf = 0;
+    let hoverRaf = 0;
+    let hoverHideTimer = null;
     let dismissedKey = '';
     let lastRenderedKey = '';
     let activeEditor = null;
+    let displayedEditor = null;
+    let displayedAnchorX = null;
+
+    let hoverActive = false;
+    let hoveredEditor = null;
+    let hoveredMath = null;
+    let isPointerInPopover = false;
+    let lastMouseX = -1;
+    let lastMouseY = -1;
+    let lastMouseTarget = null;
+    let pendingHoverEditor = null;
+
+    let cachedDark = null;
+    let cachedDarkTs = 0;
+    function getCachedDarkTheme(force = false) {
+      const now = Date.now();
+      if (force || cachedDark === null || now - cachedDarkTs > 2000) {
+        cachedDark = isDarkTheme();
+        cachedDarkTs = now;
+      }
+      return cachedDark;
+    }
+
+    let editorCache = null;
+    let editorObserver = null;
+    let observedEditor = null;
 
     function clearHighlights() {
       if (!SUPPORTS_CSS_HL) return;
@@ -3643,8 +3670,14 @@
     }
 
     function hidePopover() {
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
       pop.style.display = 'none';
       lastRenderedKey = '';
+      displayedEditor = null;
+      displayedAnchorX = null;
     }
 
     function isSupportedComposer(el) {
@@ -3676,10 +3709,13 @@
 
     const EDIT_BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'PRE']);
 
-    function extractContentEditableModel(ql) {
+    function buildContentEditableModel(ql) {
       const segments = [];
-      let text = '';
+      const nodeToSeg = new Map();
+      const blockRanges = new Map();
       const blocks = [];
+      let text = '';
+
       for (const c of ql.childNodes) {
         if (c.nodeType === 1 && (c.tagName === 'UL' || c.tagName === 'OL')) {
           for (const li of c.children) {
@@ -3693,52 +3729,109 @@
 
       for (let b = 0; b < roots.length; b++) {
         if (b > 0) text += '\n';
-        const walker = document.createTreeWalker(roots[b], NodeFilter.SHOW_TEXT);
+        const blockStart = text.length;
+        const root = roots[b];
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         let tn;
         while ((tn = walker.nextNode())) {
           const val = tn.nodeValue || '';
           const start = text.length;
           text += val;
-          segments.push({ node: tn, start, end: text.length });
+          const seg = { node: tn, start, end: text.length };
+          segments.push(seg);
+          nodeToSeg.set(tn, seg);
         }
+        blockRanges.set(root, { start: blockStart, end: text.length });
       }
 
-      let caret = -1;
+      return { text, segments, nodeToSeg, blockRanges, blocks: roots };
+    }
+
+    function firstTextSegIn(node, nodeToSeg) {
+      if (!node) return null;
+      if (node.nodeType === 3) return nodeToSeg.get(node) || null;
+      if (node.nodeType !== 1) return null;
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      let tn;
+      while ((tn = walker.nextNode())) {
+        const seg = nodeToSeg.get(tn);
+        if (seg) return seg;
+      }
+      return null;
+    }
+
+    function lastTextSegIn(node, nodeToSeg) {
+      if (!node) return null;
+      if (node.nodeType === 3) return nodeToSeg.get(node) || null;
+      if (node.nodeType !== 1) return null;
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      let last = null;
+      let tn;
+      while ((tn = walker.nextNode())) {
+        const seg = nodeToSeg.get(tn);
+        if (seg) last = seg;
+      }
+      return last;
+    }
+
+    function resolveDomPointToOffset(entry, node, offset) {
+      if (!entry || !node) return -1;
+      if (node.nodeType === 3) {
+        const seg = entry.nodeToSeg.get(node);
+        if (seg) return seg.start + Math.min(Math.max(0, offset), seg.end - seg.start);
+        return -1;
+      }
+      if (node.nodeType !== 1) return -1;
+
+      const children = node.childNodes;
+      if (node === entry.editor) {
+        if (offset <= 0) return 0;
+        if (offset < children.length) {
+          const nextEl = children[offset];
+          const br = entry.blockRanges.get(nextEl);
+          if (br) return br.start;
+          const fs = firstTextSegIn(nextEl, entry.nodeToSeg);
+          if (fs) return fs.start;
+        }
+        if (offset > 0 && offset - 1 < children.length) {
+          const prevEl = children[offset - 1];
+          const br = entry.blockRanges.get(prevEl);
+          if (br) return br.end;
+          const ls = lastTextSegIn(prevEl, entry.nodeToSeg);
+          if (ls) return ls.end;
+        }
+        return entry.text.length;
+      }
+
+      if (offset < children.length) {
+        const fs = firstTextSegIn(children[offset], entry.nodeToSeg);
+        if (fs) return fs.start;
+      }
+      if (offset > 0 && offset - 1 < children.length) {
+        const ls = lastTextSegIn(children[offset - 1], entry.nodeToSeg);
+        if (ls) return ls.end;
+      }
+
+      let cur = node;
+      while (cur && cur !== entry.editor) {
+        const br = entry.blockRanges.get(cur);
+        if (br) return offset <= 0 ? br.start : br.end;
+        cur = cur.parentElement;
+      }
+      return offset <= 0 ? 0 : entry.text.length;
+    }
+
+    function getCaretOffset(editor, entry) {
+      if (!editor || !entry) return -1;
+      if (editor.tagName === 'TEXTAREA') {
+        return typeof editor.selectionStart === 'number' ? editor.selectionStart : -1;
+      }
       const sel = window.getSelection();
-      if (sel && sel.rangeCount > 0 && ql.contains(sel.focusNode || sel.anchorNode)) {
-        const focusNode = sel.focusNode || sel.anchorNode;
-        const focusOffset = sel.focusNode ? sel.focusOffset : sel.anchorOffset;
-        if (focusNode.nodeType === 3) {
-          for (let i = 0; i < segments.length; i++) {
-            if (segments[i].node === focusNode) {
-              caret = segments[i].start + Math.min(focusOffset, segments[i].end - segments[i].start);
-              break;
-            }
-          }
-        } else if (focusNode.nodeType === 1) {
-          // Caret sits on an element boundary (e.g. empty <p><br></p> or end of <p>).
-          const refRange = document.createRange();
-          try {
-            refRange.setStart(focusNode, focusOffset);
-            refRange.collapse(true);
-            for (let i = segments.length - 1; i >= 0; i--) {
-              const s = segments[i];
-              const sr = document.createRange();
-              sr.setStart(s.node, s.end - s.start);
-              sr.collapse(true);
-              if (refRange.compareBoundaryPoints(Range.START_TO_START, sr) >= 0) {
-                caret = s.end;
-                break;
-              }
-            }
-            if (caret === -1) caret = 0;
-          } catch {
-            caret = text.length;
-          }
-        }
-      }
-
-      return { text, segments, caret };
+      if (!sel || sel.rangeCount === 0) return -1;
+      const focusNode = sel.focusNode || sel.anchorNode;
+      if (!focusNode || !editor.contains(focusNode)) return -1;
+      const focusOffset = sel.focusNode ? sel.focusOffset : sel.anchorOffset;
+      return resolveDomPointToOffset(entry, focusNode, focusOffset);
     }
 
     function offsetToDomPoint(segments, offset) {
@@ -3758,6 +3851,29 @@
       if (lo < segments.length) return { node: segments[lo].node, offset: 0 };
       if (hi >= 0) return { node: segments[hi].node, offset: segments[hi].end - segments[hi].start };
       return null;
+    }
+
+    function makeHighlightRange(segments, startOff, endOff) {
+      if (startOff >= endOff || !segments.length) return null;
+      const p1 = offsetToDomPoint(segments, startOff);
+      const p2 = offsetToDomPoint(segments, endOff);
+      if (!p1 || !p2) return null;
+      try {
+        if (SUPPORTS_STATIC_RANGE) {
+          return new StaticRange({
+            startContainer: p1.node,
+            startOffset: p1.offset,
+            endContainer: p2.node,
+            endOffset: p2.offset,
+          });
+        }
+        const r = document.createRange();
+        r.setStart(p1.node, p1.offset);
+        r.setEnd(p2.node, p2.offset);
+        return r;
+      } catch {
+        return null;
+      }
     }
 
     function makeDomRange(segments, startOff, endOff) {
@@ -3818,18 +3934,34 @@
         const ch = text[i];
 
         // Fenced code block at start of line
-        if ((i === 0 || text[i - 1] === '\n') && text.startsWith('```', i)) {
-          let tickEnd = i + 3;
+        if ((i === 0 || text[i - 1] === '\n') && /^[ \t]*```/.test(text.slice(i, i + 16))) {
+          let fenceStart = i;
+          while (text[fenceStart] === ' ' || text[fenceStart] === '\t') fenceStart++;
+          let tickEnd = fenceStart + 3;
           while (text[tickEnd] === '`') tickEnd++;
-          const fence = text.slice(i, tickEnd);
+          const fence = text.slice(fenceStart, tickEnd);
           const nlAfter = text.indexOf('\n', tickEnd);
           if (nlAfter !== -1) {
-            let closePos = text.indexOf(`\n${fence}`, nlAfter);
-            const endPos = closePos !== -1 ? closePos + 1 + fence.length : n;
+            let searchFrom = nlAfter;
+            let closeLineStart = -1;
+            let closeLineEnd = -1;
+            while (searchFrom < n) {
+              const nextNl = text.indexOf('\n', searchFrom + 1);
+              const lineSlice = text.slice(searchFrom + 1, nextNl === -1 ? n : nextNl);
+              const trimmedLine = lineSlice.trim();
+              if (trimmedLine.startsWith(fence) && /^`+$/.test(trimmedLine) && trimmedLine.length >= fence.length) {
+                closeLineStart = searchFrom + 1;
+                closeLineEnd = nextNl === -1 ? n : nextNl;
+                break;
+              }
+              if (nextNl === -1) break;
+              searchFrom = nextNl;
+            }
+            const endPos = closeLineEnd !== -1 ? closeLineEnd : n;
             codeRanges.push([i, endPos]);
             codeMask.push([i, endPos]);
-            delimRanges.push([i, tickEnd]);
-            if (closePos !== -1) delimRanges.push([closePos + 1, endPos]);
+            delimRanges.push([fenceStart, tickEnd]);
+            if (closeLineStart !== -1) delimRanges.push([closeLineStart, closeLineEnd]);
             i = endPos;
             continue;
           }
@@ -4096,9 +4228,11 @@
       };
     }
 
-    function applyCssHighlights(segments, tokens) {
+    function applyCssHighlights(editor, segments, tokens) {
       if (!SUPPORTS_CSS_HL) return;
-      document.documentElement.classList.toggle('__gem-hl-dark', isDarkTheme());
+      if (editor && editor.classList) {
+        editor.classList.toggle('__gem-hl-dark', getCachedDarkTheme());
+      }
       const groups = [
         ['gem-md-delim', tokens.delimRanges],
         ['gem-md-error', tokens.errorRanges],
@@ -4110,12 +4244,214 @@
         }
         const ranges = [];
         for (let i = 0; i < pairs.length; i++) {
-          const r = makeDomRange(segments, pairs[i][0], pairs[i][1]);
+          const r = makeHighlightRange(segments, pairs[i][0], pairs[i][1]);
           if (r) ranges.push(r);
         }
         if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges));
         else CSS.highlights.delete(name);
       }
+    }
+
+    function observeEditor(editor) {
+      if (observedEditor === editor) return;
+      if (editorObserver) {
+        editorObserver.disconnect();
+        editorObserver = null;
+      }
+      observedEditor = null;
+      if (!editor || editor.tagName === 'TEXTAREA') return;
+      editorObserver = new MutationObserver(() => {
+        if (editorCache && editorCache.editor === editor) {
+          editorCache.dirty = true;
+        }
+        if (!isComposing) scheduleModelRefresh(editor, 40);
+      });
+      editorObserver.observe(editor, { childList: true, characterData: true, subtree: true });
+      observedEditor = editor;
+    }
+
+    function ensureEditorModel(editor, { updateHighlights = true } = {}) {
+      if (!editor || !editor.isConnected) return null;
+      if (editor.tagName === 'TEXTAREA') {
+        const text = editor.value || '';
+        if (editorCache && editorCache.editor === editor && !editorCache.dirty && editorCache.text === text) {
+          return editorCache;
+        }
+        if (updateHighlights) clearHighlights();
+        const tokens = text && text.length <= MAX_MATH_SCAN_CHARS ? scanComposerTokens(text) : { mathSpans: [], delimRanges: [], errorRanges: [] };
+        editorCache = {
+          editor,
+          text,
+          segments: null,
+          nodeToSeg: null,
+          blockRanges: null,
+          blocks: null,
+          tokens,
+          dirty: false,
+        };
+        return editorCache;
+      }
+
+      observeEditor(editor);
+      if (editorCache && editorCache.editor === editor && !editorCache.dirty) {
+        return editorCache;
+      }
+
+      const model = buildContentEditableModel(editor);
+      const text = model.text;
+      const tokens =
+        text && text.length <= MAX_MATH_SCAN_CHARS
+          ? scanComposerTokens(text)
+          : { mathSpans: [], delimRanges: [], errorRanges: [] };
+
+      editorCache = {
+        editor,
+        text,
+        segments: model.segments,
+        nodeToSeg: model.nodeToSeg,
+        blockRanges: model.blockRanges,
+        blocks: model.blocks,
+        tokens,
+        dirty: false,
+      };
+
+      if (updateHighlights) {
+        if (text && text.length <= MAX_HIGHLIGHT_CHARS) {
+          applyCssHighlights(editor, model.segments, tokens);
+        } else {
+          clearHighlights();
+        }
+      }
+      return editorCache;
+    }
+
+    function findMathAtCaret(mathSpans, caret) {
+      if (!mathSpans || !mathSpans.length || caret < 0) return null;
+      for (let i = 0; i < mathSpans.length; i++) {
+        const m = mathSpans[i];
+        if (m.displayMode) {
+          // For block formulas ($$...$$, \[...\]), include the opening boundary too.
+          if (caret >= m.start && caret <= m.end) return m;
+        } else if (caret > m.start && caret <= m.end) {
+          return m;
+        }
+      }
+      return null;
+    }
+
+    function findDisplayMathCoveringBlock(entry, blockEl) {
+      const br = entry.blockRanges && entry.blockRanges.get(blockEl);
+      if (!br) return null;
+      const spans = entry.tokens.mathSpans;
+      if (!spans.length) return null;
+      const text = entry.text;
+      let trimStart = br.start;
+      let trimEnd = br.end;
+      while (trimStart < trimEnd && /\s/.test(text[trimStart])) trimStart++;
+      while (trimEnd > trimStart && /\s/.test(text[trimEnd - 1])) trimEnd--;
+
+      for (let i = 0; i < spans.length; i++) {
+        const m = spans[i];
+        if (!m.displayMode) continue;
+        if (br.start === br.end) {
+          // Empty line (<p><br></p>) strictly inside a multi-line $$...$$ or \[...\] block.
+          if (br.start > m.start && br.end < m.end) return m;
+        } else if (trimStart >= m.start && trimEnd <= m.end) {
+          return m;
+        }
+      }
+      return null;
+    }
+
+    function findMathAtPoint(editor, entry, clientX, clientY, target) {
+      if (!editor || !entry || editor.tagName === 'TEXTAREA') return null;
+      const spans = entry.tokens.mathSpans;
+      if (!spans.length) return null;
+
+      // 1. Direct block check for multi-line / standalone $$...$$ or \[...\] blocks:
+      //    Hovering anywhere on any line of the block (including trailing space or empty lines) triggers preview.
+      let cur = target instanceof Element ? target : target && target.parentElement;
+      while (cur && cur !== editor) {
+        if (entry.blockRanges.has(cur)) {
+          const blockMath = findDisplayMathCoveringBlock(entry, cur);
+          if (blockMath) {
+            return { span: blockMath, anchorX: clientX };
+          }
+          break;
+        }
+        cur = cur.parentElement;
+      }
+
+      // 1b. Pointer sits in the small vertical margin/gap between lines inside a multi-line display block.
+      if (target === editor && entry.blocks && entry.blocks.length > 1) {
+        const blocks = entry.blocks;
+        for (let i = 0; i < blocks.length - 1; i++) {
+          const r1 = blocks[i].getBoundingClientRect();
+          if (clientY < r1.top) break;
+          if (clientY >= r1.bottom) {
+            const r2 = blocks[i + 1].getBoundingClientRect();
+            if (clientY <= r2.top) {
+              const m1 = findDisplayMathCoveringBlock(entry, blocks[i]);
+              const m2 = findDisplayMathCoveringBlock(entry, blocks[i + 1]);
+              if (m1 && m1 === m2) {
+                return { span: m1, anchorX: clientX };
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      // 2. Character-level hit-test for inline math ($...$, \(...\)) and single-line inline $$...$$.
+      let ptNode = null;
+      let ptOffset = 0;
+      if (typeof document.caretPositionFromPoint === 'function') {
+        const pos = document.caretPositionFromPoint(clientX, clientY);
+        if (pos && pos.offsetNode) {
+          ptNode = pos.offsetNode;
+          ptOffset = pos.offset;
+        }
+      } else if (typeof document.caretRangeFromPoint === 'function') {
+        const range = document.caretRangeFromPoint(clientX, clientY);
+        if (range) {
+          ptNode = range.startContainer;
+          ptOffset = range.startOffset;
+        }
+      }
+      if (!ptNode || !editor.contains(ptNode)) return null;
+
+      const charOff = resolveDomPointToOffset(entry, ptNode, ptOffset);
+      if (charOff < 0) return null;
+
+      let candidate = null;
+      for (let i = 0; i < spans.length; i++) {
+        const m = spans[i];
+        if (charOff >= m.start && charOff <= m.end) {
+          candidate = m;
+          break;
+        }
+      }
+      if (!candidate) return null;
+
+      // Verify pointer is actually near the visual bounds of the math span
+      // (prevents triggering an inline formula when hovering blank space far to the right of the line).
+      const spanRange = makeDomRange(entry.segments, candidate.start, candidate.end);
+      if (!spanRange) return null;
+      const rects = spanRange.getClientRects();
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (
+          r.width > 0 &&
+          r.height > 0 &&
+          clientX >= r.left - 8 &&
+          clientX <= r.right + 8 &&
+          clientY >= r.top - 5 &&
+          clientY <= r.bottom + 5
+        ) {
+          return { span: candidate, anchorX: clientX };
+        }
+      }
+      return null;
     }
 
     function renderPopoverFormula(tex, displayMode) {
@@ -4182,15 +4518,18 @@
       };
     }
 
-    function positionPopover(editor) {
+    function positionPopover(editor, preferredAnchorX = null) {
       const box =
         editor.closest('div.input-area-container, input-container, .query-box-input-wrapper, query-box, user-query') ||
         editor;
       const boxRect = box.getBoundingClientRect();
       const edRect = editor.getBoundingClientRect();
-      let anchorX = edRect.left + Math.min(48, edRect.width * 0.2);
+      let anchorX =
+        typeof preferredAnchorX === 'number' && preferredAnchorX > 0
+          ? preferredAnchorX
+          : edRect.left + Math.min(48, edRect.width * 0.2);
 
-      if (editor.tagName !== 'TEXTAREA') {
+      if (preferredAnchorX === null && editor.tagName !== 'TEXTAREA') {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0) {
           const cr = sel.getRangeAt(0).getBoundingClientRect();
@@ -4203,158 +4542,342 @@
       const popW = pop.offsetWidth || 260;
       const popH = pop.offsetHeight || 64;
       const winW = document.documentElement.clientWidth || window.innerWidth || 1024;
+      const winH = document.documentElement.clientHeight || window.innerHeight || 768;
       const left = Math.max(12, Math.min(winW - popW - 12, Math.round(anchorX - Math.min(60, popW * 0.2))));
       const topAnchor = Math.min(boxRect.top, edRect.top);
-      const top = Math.max(12, Math.round(topAnchor - popH - 10));
+      let top = Math.round(topAnchor - popH - 10);
+      if (top < 12) {
+        const belowTop = Math.round(Math.max(boxRect.bottom, edRect.bottom) + 10);
+        if (belowTop + popH <= winH - 12) {
+          top = belowTop;
+        } else {
+          top = 12;
+        }
+      }
       pop.style.left = `${left}px`;
       pop.style.top = `${top}px`;
     }
 
-    function updateComposerUI() {
-      updateTimer = null;
-      if (isComposing) return;
-
-      const editor = getActiveComposer();
-      if (!editor || !editor.isConnected) {
-        activeEditor = null;
-        clearHighlights();
-        hidePopover();
-        return;
-      }
-      activeEditor = editor;
-
-      let text = '';
-      let segments = null;
-      let caret = -1;
-      if (editor.tagName === 'TEXTAREA') {
-        text = editor.value || '';
-        caret = typeof editor.selectionStart === 'number' ? editor.selectionStart : -1;
-        clearHighlights();
-      } else {
-        const model = extractContentEditableModel(editor);
-        text = model.text;
-        segments = model.segments;
-        caret = model.caret;
-      }
-
-      if (!text || text.length > MAX_HIGHLIGHT_CHARS) {
-        clearHighlights();
+    function showMathPopover(editor, text, mathSpan, anchorX = null) {
+      if (!CONFIG.composerMathPopover || !mathSpan) {
         hidePopover();
         return;
       }
 
-      const tokens = scanComposerTokens(text);
-      if (segments) {
-        applyCssHighlights(segments, tokens);
-      }
-
-      if (!CONFIG.composerMathPopover || caret < 0) {
-        hidePopover();
-        return;
-      }
-
-      let activeMath = null;
-      for (let i = 0; i < tokens.mathSpans.length; i++) {
-        const m = tokens.mathSpans[i];
-        // Trigger when caret is inside the formula or touching its closing delimiter.
-        if (caret > m.start && caret <= m.end) {
-          activeMath = m;
-          break;
-        }
-      }
-
-      if (!activeMath) {
-        dismissedKey = '';
-        hidePopover();
-        return;
-      }
-
-      const rawTex = text.slice(activeMath.bodyStart, activeMath.bodyEnd).trim();
+      const rawTex = text.slice(mathSpan.bodyStart, mathSpan.bodyEnd).trim();
       if (!rawTex) {
         hidePopover();
         return;
       }
 
-      const key = `${activeMath.displayMode ? 'D' : 'I'}|${activeMath.unclosed ? 'U' : 'C'}|${rawTex}`;
+      const key = `${mathSpan.displayMode ? 'D' : 'I'}|${mathSpan.unclosed ? 'U' : 'C'}|${rawTex}`;
       if (key === dismissedKey) {
         hidePopover();
         return;
       }
 
-      pop.classList.toggle('dark', isDarkTheme());
-      if (key !== lastRenderedKey) {
-        const rendered = renderPopoverFormula(rawTex, activeMath.displayMode);
-        if (!rendered.ok) {
-          hidePopover();
-          return;
-        }
-        if (rendered.el && rendered.el.parentNode !== popBody) {
-          popBody.replaceChildren(rendered.el);
-        }
-        markTaggedKatex(popBody);
-
-        if (activeMath.unclosed) {
-          popBadge.textContent = `未閉合 ${activeMath.openTok}`;
-          popBadge.className = '__gem-pop-badge warn';
-        } else {
-          popBadge.textContent = activeMath.displayMode ? '區塊公式' : '行內公式';
-          popBadge.className = '__gem-pop-badge';
-        }
-
-        if (rendered.hint) {
-          popHint.textContent = rendered.hint;
-          popHint.style.display = '';
-        } else {
-          popHint.style.display = 'none';
-        }
-
-        if (rendered.err) {
-          popErr.textContent = rendered.err;
-          popErr.style.display = '';
-        } else {
-          popErr.style.display = 'none';
-        }
-        lastRenderedKey = key;
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
       }
 
-      pop.style.display = 'flex';
-      positionPopover(editor);
+      const isAlreadySame =
+        key === lastRenderedKey &&
+        pop.style.display === 'flex' &&
+        displayedEditor === editor;
+
+      if (!isAlreadySame) {
+        pop.classList.toggle('dark', getCachedDarkTheme());
+        if (key !== lastRenderedKey) {
+          const rendered = renderPopoverFormula(rawTex, mathSpan.displayMode);
+          if (!rendered.ok) {
+            hidePopover();
+            return;
+          }
+          if (rendered.el && rendered.el.parentNode !== popBody) {
+            popBody.replaceChildren(rendered.el);
+          }
+          markTaggedKatex(popBody);
+
+          if (mathSpan.unclosed) {
+            popBadge.textContent = `未閉合 ${mathSpan.openTok}`;
+            popBadge.className = '__gem-pop-badge warn';
+          } else {
+            popBadge.textContent = mathSpan.displayMode ? '區塊公式' : '行內公式';
+            popBadge.className = '__gem-pop-badge';
+          }
+
+          if (rendered.hint) {
+            popHint.textContent = rendered.hint;
+            popHint.style.display = '';
+          } else {
+            popHint.style.display = 'none';
+          }
+
+          if (rendered.err) {
+            popErr.textContent = rendered.err;
+            popErr.style.display = '';
+          } else {
+            popErr.style.display = 'none';
+          }
+          lastRenderedKey = key;
+        }
+        pop.style.display = 'flex';
+        displayedEditor = editor;
+        displayedAnchorX = anchorX;
+        positionPopover(editor, anchorX);
+      } else if (
+        anchorX !== null &&
+        (displayedAnchorX === null || Math.abs(anchorX - displayedAnchorX) > 36)
+      ) {
+        displayedAnchorX = anchorX;
+        positionPopover(editor, anchorX);
+      }
     }
 
-    function scheduleComposerUpdate(delay = 45) {
-      if (isComposing) return;
-      if (updateTimer) clearTimeout(updateTimer);
-      updateTimer = setTimeout(updateComposerUI, delay);
+    function resolveAndRenderPopover({ allowGraceHide = false } = {}) {
+      if (!CONFIG.composerMathPopover) return;
+
+      // 1. Active hover on a formula takes priority so user can inspect any block while editing elsewhere.
+      if (hoverActive && hoveredEditor && hoveredEditor.isConnected && hoveredMath) {
+        const entry = ensureEditorModel(hoveredEditor, { updateHighlights: false });
+        if (entry && entry.text) {
+          showMathPopover(hoveredEditor, entry.text, hoveredMath.span, hoveredMath.anchorX);
+          return;
+        }
+      }
+
+      // 2. Keep popover alive while pointer is directly over the popover (e.g. scrolling wide formula).
+      if (isPointerInPopover && pop.style.display !== 'none' && displayedEditor && displayedEditor.isConnected) {
+        return;
+      }
+
+      // 3. Cursor inside a formula in the active composer.
+      const editor = getActiveComposer();
+      if (editor && editor.isConnected) {
+        activeEditor = editor;
+        const entry = ensureEditorModel(editor, { updateHighlights: false });
+        if (entry && entry.text) {
+          const caret = getCaretOffset(editor, entry);
+          const caretMath = findMathAtCaret(entry.tokens.mathSpans, caret);
+          if (caretMath) {
+            showMathPopover(editor, entry.text, caretMath, null);
+            return;
+          }
+        }
+      } else {
+        activeEditor = null;
+      }
+
+      // 4. Nothing active — clear dismiss memory when leaving formula, and hide (with optional grace delay for hover).
+      dismissedKey = '';
+      if (allowGraceHide && pop.style.display !== 'none') {
+        if (!hoverHideTimer) {
+          hoverHideTimer = setTimeout(() => {
+            hoverHideTimer = null;
+            if (!isPointerInPopover) {
+              resolveAndRenderPopover({ allowGraceHide: false });
+            }
+          }, 120);
+        }
+        return;
+      }
+      hidePopover();
     }
+
+    function refreshEditorModelAndUI(targetEditor = null) {
+      modelTimer = null;
+      if (isComposing) return;
+
+      const editor = (targetEditor && targetEditor.isConnected ? targetEditor : null) || getActiveComposer() || hoveredEditor;
+      if (!editor || !editor.isConnected) {
+        activeEditor = null;
+        clearHighlights();
+        if (!isPointerInPopover) hidePopover();
+        return;
+      }
+
+      ensureEditorModel(editor, { updateHighlights: true });
+      resolveAndRenderPopover({ allowGraceHide: false });
+    }
+
+    function scheduleModelRefresh(editor, delay = 40) {
+      if (isComposing) return;
+      if (modelTimer) clearTimeout(modelTimer);
+      modelTimer = setTimeout(() => refreshEditorModelAndUI(editor), delay);
+    }
+
+    function scheduleCaretUpdate() {
+      if (isComposing || caretRaf) return;
+      caretRaf = requestAnimationFrame(() => {
+        caretRaf = 0;
+        if (isComposing) return;
+        const editor = getActiveComposer();
+        if (!editor || !editor.isConnected) {
+          activeEditor = null;
+          if (!hoverActive && !isPointerInPopover) hidePopover();
+          return;
+        }
+        activeEditor = editor;
+        // Fast path: reuse cached model/tokens without touching DOM or CSS.highlights!
+        const entry = ensureEditorModel(editor, { updateHighlights: editorCache === null || editorCache.editor !== editor || editorCache.dirty });
+        if (!entry) {
+          if (!hoverActive && !isPointerInPopover) hidePopover();
+          return;
+        }
+        // If user clicked inside editor while not hovering a formula, show cursor formula cleanly.
+        resolveAndRenderPopover({ allowGraceHide: false });
+      });
+    }
+
+    function processHoverFrame() {
+      hoverRaf = 0;
+      if (isComposing || !CONFIG.composerMathPopover) return;
+      const ql = pendingHoverEditor;
+      if (!ql || !ql.isConnected) {
+        if (hoverActive || hoveredMath) {
+          hoverActive = false;
+          hoveredMath = null;
+          hoveredEditor = null;
+          resolveAndRenderPopover({ allowGraceHide: true });
+        }
+        return;
+      }
+
+      const needsInit = !editorCache || editorCache.editor !== ql || editorCache.dirty;
+      const entry = ensureEditorModel(ql, { updateHighlights: needsInit });
+      const hit = entry ? findMathAtPoint(ql, entry, lastMouseX, lastMouseY, lastMouseTarget) : null;
+      if (hit) {
+        hoverActive = true;
+        hoveredEditor = ql;
+        hoveredMath = hit;
+        resolveAndRenderPopover({ allowGraceHide: false });
+      } else if (hoverActive || hoveredMath) {
+        hoverActive = false;
+        hoveredMath = null;
+        hoveredEditor = null;
+        resolveAndRenderPopover({ allowGraceHide: true });
+      }
+    }
+
+    pop.addEventListener('mouseenter', () => {
+      isPointerInPopover = true;
+      if (hoverHideTimer) {
+        clearTimeout(hoverHideTimer);
+        hoverHideTimer = null;
+      }
+    });
+    pop.addEventListener('mouseleave', () => {
+      isPointerInPopover = false;
+      resolveAndRenderPopover({ allowGraceHide: false });
+    });
 
     const onInput = (e) => {
       const t = e.target instanceof Element ? e.target : null;
-      if (!t || (!isSupportedComposer(t) && !t.closest('div.ql-editor'))) return;
+      const editor = t && (isSupportedComposer(t) ? t : t.closest('div.ql-editor'));
+      if (!editor) return;
+      if (editorCache && editorCache.editor === editor) editorCache.dirty = true;
       dismissedKey = '';
-      scheduleComposerUpdate(45);
+      hoverActive = false;
+      hoveredMath = null;
+      scheduleModelRefresh(editor, 40);
     };
     const onSelectionChange = () => {
-      if (!getActiveComposer()) {
-        if (pop.style.display !== 'none') hidePopover();
+      if (isComposing) return;
+      const editor = getActiveComposer();
+      if (!editor) {
+        if (!hoverActive && !isPointerInPopover && pop.style.display !== 'none') {
+          hidePopover();
+        }
         return;
       }
-      scheduleComposerUpdate(35);
+      // Clicking / moving caret should prioritize cursor when mouse isn't actively hovering a different formula.
+      if (!hoverActive) {
+        scheduleCaretUpdate();
+      } else {
+        // Still update activeEditor & refresh if hovered formula disappeared.
+        activeEditor = editor;
+      }
+    };
+    const onPointerDown = (e) => {
+      const t = e.target instanceof Element ? e.target : null;
+      if (!t || pop.contains(t)) return;
+      const editor = isSupportedComposer(t) ? t : t.closest('div.ql-editor');
+      if (editor) {
+        // On click inside composer, let the new caret position govern until mouse moves again.
+        hoverActive = false;
+        hoveredMath = null;
+        scheduleCaretUpdate();
+      }
+    };
+    const onKeyUp = (e) => {
+      const t = e.target instanceof Element ? e.target : null;
+      if (t && t.tagName === 'TEXTAREA' && isSupportedComposer(t)) {
+        scheduleCaretUpdate();
+      }
     };
     const onKeyDown = (e) => {
       if (e.key === 'Escape' && pop.style.display !== 'none') {
         dismissedKey = lastRenderedKey;
+        hoverActive = false;
+        hoveredMath = null;
         hidePopover();
+        return;
+      }
+      if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt' && e.key !== 'Meta') {
+        if (hoverActive || hoveredMath) {
+          hoverActive = false;
+          hoveredMath = null;
+          scheduleCaretUpdate();
+        }
+      }
+    };
+    const onMouseMove = (e) => {
+      if (!CONFIG.composerMathPopover || isComposing) return;
+      const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
+      if (!t) return;
+      if (pop.contains(t)) return;
+      const ql = t.closest('div.ql-editor');
+      if (!ql) {
+        pendingHoverEditor = null;
+        if (hoverActive || hoveredMath) {
+          hoverActive = false;
+          hoveredMath = null;
+          hoveredEditor = null;
+          resolveAndRenderPopover({ allowGraceHide: true });
+        }
+        return;
+      }
+      if (
+        ql === pendingHoverEditor &&
+        Math.abs(e.clientX - lastMouseX) < 2 &&
+        Math.abs(e.clientY - lastMouseY) < 2
+      ) {
+        return;
+      }
+      pendingHoverEditor = ql;
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+      lastMouseTarget = t;
+      if (!hoverRaf) {
+        hoverRaf = requestAnimationFrame(processHoverFrame);
       }
     };
     const onFocusIn = (e) => {
       const t = e.target instanceof Element ? e.target : null;
-      if (t && (isSupportedComposer(t) || t.closest('div.ql-editor'))) {
-        scheduleComposerUpdate(30);
+      const editor = t && (isSupportedComposer(t) ? t : t.closest('div.ql-editor'));
+      if (!editor) return;
+      getCachedDarkTheme(true);
+      activeEditor = editor;
+      if (!editorCache || editorCache.editor !== editor || editorCache.dirty) {
+        scheduleModelRefresh(editor, 30);
+      } else {
+        scheduleCaretUpdate();
       }
     };
     const onFocusOut = () => {
       setTimeout(() => {
-        if (!getActiveComposer()) {
+        if (!getActiveComposer() && !hoverActive && !isPointerInPopover) {
           hidePopover();
         }
       }, 60);
@@ -4362,21 +4885,33 @@
     const onCompStart = () => {
       isComposing = true;
     };
-    const onCompEnd = () => {
+    const onCompEnd = (e) => {
       isComposing = false;
-      scheduleComposerUpdate(30);
+      const t = e.target instanceof Element ? e.target : null;
+      const editor = (t && (isSupportedComposer(t) ? t : t.closest('div.ql-editor'))) || getActiveComposer();
+      if (editor && editorCache && editorCache.editor === editor) editorCache.dirty = true;
+      scheduleModelRefresh(editor, 30);
     };
+    let repositionRaf = 0;
     const onResizeOrScroll = () => {
-      if (pop.style.display !== 'none' && activeEditor && activeEditor.isConnected) {
-        positionPopover(activeEditor);
-      }
+      if (pop.style.display === 'none' || repositionRaf) return;
+      const ed = displayedEditor || activeEditor;
+      if (!ed || !ed.isConnected) return;
+      repositionRaf = requestAnimationFrame(() => {
+        repositionRaf = 0;
+        const targetEd = displayedEditor || activeEditor;
+        if (pop.style.display !== 'none' && targetEd && targetEd.isConnected) {
+          positionPopover(targetEd, displayedAnchorX);
+        }
+      });
     };
 
     document.addEventListener('input', onInput, true);
     document.addEventListener('selectionchange', onSelectionChange, true);
-    document.addEventListener('keyup', onSelectionChange, true);
-    document.addEventListener('mouseup', onSelectionChange, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keyup', onKeyUp, true);
     document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('mousemove', onMouseMove, { passive: true, capture: true });
     document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('focusout', onFocusOut, true);
     document.addEventListener('compositionstart', onCompStart, true);
@@ -4385,12 +4920,21 @@
     window.addEventListener('scroll', onResizeOrScroll, { passive: true, capture: true });
 
     cleanups.push(() => {
-      if (updateTimer) clearTimeout(updateTimer);
+      if (modelTimer) clearTimeout(modelTimer);
+      if (hoverHideTimer) clearTimeout(hoverHideTimer);
+      if (caretRaf) cancelAnimationFrame(caretRaf);
+      if (hoverRaf) cancelAnimationFrame(hoverRaf);
+      if (repositionRaf) cancelAnimationFrame(repositionRaf);
+      if (editorObserver) {
+        editorObserver.disconnect();
+        editorObserver = null;
+      }
       document.removeEventListener('input', onInput, true);
       document.removeEventListener('selectionchange', onSelectionChange, true);
-      document.removeEventListener('keyup', onSelectionChange, true);
-      document.removeEventListener('mouseup', onSelectionChange, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keyup', onKeyUp, true);
       document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('mousemove', onMouseMove, true);
       document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('focusout', onFocusOut, true);
       document.removeEventListener('compositionstart', onCompStart, true);
@@ -4399,6 +4943,9 @@
       window.removeEventListener('scroll', onResizeOrScroll, true);
       clearHighlights();
       document.documentElement.classList.remove('__gem-hl-dark');
+      for (const el of document.querySelectorAll('div.ql-editor.__gem-hl-dark')) {
+        el.classList.remove('__gem-hl-dark');
+      }
       pop.remove();
     });
   }

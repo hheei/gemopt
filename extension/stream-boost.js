@@ -1463,7 +1463,11 @@ function installGeminiComposerMarkdown(pageWin) {
       }
     }
 
-    if (!inlineOps.length && !lineOps.length) return;
+    if (!inlineOps.length && !lineOps.length) {
+      syncedQuills.add(q);
+      dirtyQuills.delete(q);
+      return;
+    }
 
     const prevUserOnly = q.history && q.history.options ? q.history.options.userOnly : undefined;
     const savedSel = lineOps.length > 0 && typeof q.getSelection === 'function' ? q.getSelection() : null;
@@ -1488,6 +1492,8 @@ function installGeminiComposerMarkdown(pageWin) {
       if (q.history && q.history.options && prevUserOnly !== undefined) {
         q.history.options.userOnly = prevUserOnly;
       }
+      syncedQuills.add(q);
+      dirtyQuills.delete(q);
       isSyncing = false;
     }
   }
@@ -1502,24 +1508,30 @@ function installGeminiComposerMarkdown(pageWin) {
   }
 
   const boundQuills = new Map();
+  const syncedQuills = new WeakSet();
+  const dirtyQuills = new WeakSet();
   function ensureQuillBound(ql) {
-    if (!ql || !ql.isConnected) return;
+    if (!ql || !ql.isConnected) return null;
     const rich = ql.closest('rich-textarea');
     const q = rich && rich.__quill;
-    if (!q || typeof q.on !== 'function' || boundQuills.has(q)) return;
+    if (!q || typeof q.on !== 'function') return null;
+    if (boundQuills.has(q)) return q;
     const onTextChange = (_delta, _oldDelta, source) => {
       if (source === 'silent' || isSyncing || isComposing) return;
+      dirtyQuills.add(q);
       scheduleSync(ql, 25);
     };
     q.on('text-change', onTextChange);
     boundQuills.set(q, onTextChange);
+    return q;
   }
 
   const onInput = (e) => {
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
     if (ql) {
-      ensureQuillBound(ql);
+      const q = ensureQuillBound(ql);
+      if (q) dirtyQuills.add(q);
       scheduleSync(ql, 40);
     }
   };
@@ -1527,8 +1539,10 @@ function installGeminiComposerMarkdown(pageWin) {
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
     if (ql) {
-      ensureQuillBound(ql);
-      scheduleSync(ql, 40);
+      const q = ensureQuillBound(ql);
+      if (!q || !syncedQuills.has(q) || dirtyQuills.has(q)) {
+        scheduleSync(ql, 40);
+      }
     }
   };
   const onKeyUp = (e) => {
@@ -1536,6 +1550,9 @@ function installGeminiComposerMarkdown(pageWin) {
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
     if (ql) {
+      const rich = ql.closest('rich-textarea');
+      const q = rich && rich.__quill;
+      if (q && boundQuills.has(q)) return;
       ensureQuillBound(ql);
       scheduleSync(ql, 20);
     }
@@ -1548,7 +1565,8 @@ function installGeminiComposerMarkdown(pageWin) {
     const t = e.target instanceof Element ? e.target : e.target && e.target.parentElement;
     const ql = t && t.closest && t.closest('div.ql-editor');
     if (ql) {
-      ensureQuillBound(ql);
+      const q = ensureQuillBound(ql);
+      if (q) dirtyQuills.add(q);
       scheduleSync(ql, 30);
     }
   };
