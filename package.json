@@ -1,6 +1,6 @@
 {
   "name": "gemopt",
-  "version": "2.12.0",
+  "version": "2.12.1",
   "private": true,
   "description": "Boost Gemini & NotebookLM speed & UX: stream cache, auto-fold, minimap, KaTeX & Markdown bubbles, composer tools. Unofficial.",
   "repository": "https://github.com/hheei/gemopt",

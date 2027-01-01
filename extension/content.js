@@ -1863,6 +1863,7 @@
     const isCoarsePointer =
       typeof window.matchMedia === 'function' && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
     let maxViewportHeight = window.innerHeight || 0;
+    let skippedFoldForKeyboard = false;
 
     function isKeyboardEditing() {
       // Only defer folding on touch devices when a soft keyboard visibly shrinks the viewport.
@@ -1896,7 +1897,11 @@
       });
       for (const item of plan) {
         if (item.fold) {
-          if (!skipNewFold) foldTurn(item.el, item.h);
+          if (skipNewFold) {
+            skippedFoldForKeyboard = true;
+          } else {
+            foldTurn(item.el, item.h);
+          }
         } else {
           unfoldTurn(item.el);
         }
@@ -2010,7 +2015,9 @@
             const el = entry.target;
             if (entry.isIntersecting || tailSet.has(el)) {
               unfoldTurn(el);
-            } else if (!skipNewFold) {
+            } else if (skipNewFold) {
+              skippedFoldForKeyboard = true;
+            } else {
               foldTurn(el, entry.boundingClientRect.height);
             }
           }
@@ -2172,11 +2179,20 @@
       }, 550);
     }
 
+    function onFocusOut(e) {
+      if (!enabled || !activeScroller || !skippedFoldForKeyboard) return;
+      const t = e && e.target;
+      if (!(t instanceof Element)) return;
+      if (t.tagName !== 'TEXTAREA' && t.tagName !== 'INPUT' && !t.isContentEditable) return;
+      skippedFoldForKeyboard = false;
+      scheduleViewportSync();
+    }
+
     window.addEventListener('popstate', scheduleSync);
     window.addEventListener('beforeprint', handleBeforePrint);
     window.addEventListener('resize', scheduleViewportSync, { passive: true });
     document.addEventListener('fullscreenchange', onFullscreenChange, true);
-    document.addEventListener('focusout', onViewportOrFocusChange, true);
+    document.addEventListener('focusout', onFocusOut, true);
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', scheduleViewportSync);
     }
@@ -2207,7 +2223,7 @@
       window.removeEventListener('beforeprint', handleBeforePrint);
       window.removeEventListener('resize', scheduleViewportSync);
       document.removeEventListener('fullscreenchange', onFullscreenChange, true);
-      document.removeEventListener('focusout', onViewportOrFocusChange, true);
+      document.removeEventListener('focusout', onFocusOut, true);
       if (window.visualViewport) {
         window.visualViewport.removeEventListener('resize', scheduleViewportSync);
       }

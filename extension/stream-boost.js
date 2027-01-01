@@ -947,12 +947,97 @@ function installGeminiStreamOptimizer(pageWin) {
     });
   }
 
+  let copyPatched = false;
+  let detachCopyTrigger = null;
+  function tryPatchCopyHtmlInliner() {
+    if (copyPatched) return true;
+    const ns = pageWin.default_BardChatUi;
+    if (!ns || typeof ns !== 'object') return false;
+    const keys = Object.keys(ns);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const val = ns[key];
+      if (typeof val !== 'function' || !val.constructor || val.constructor.name !== 'AsyncFunction') continue;
+      let src = '';
+      try {
+        src = Function.prototype.toString.call(val);
+      } catch {
+        continue;
+      }
+      if (!src.includes('bard_copy_action_id') || !src.includes('bard-copy-action-visited-styles')) continue;
+      if (val.__gemPatched) {
+        copyPatched = true;
+        if (detachCopyTrigger) detachCopyTrigger();
+        return true;
+      }
+      const m = src.match(/var\s+\w+\s*=\s*(\w+)\.(\w+)\s*;\s*if\(\w+\.parentElement\)/);
+      const skipOptKey = m && m[2];
+      if (!skipOptKey) return false;
+      const origCopyHtml = val;
+      const wrappedCopyHtml = async function (a, b, c) {
+        const nextOpts =
+          c && typeof c === 'object'
+            ? Object.assign({}, c, { [skipOptKey]: true })
+            : { [skipOptKey]: true };
+        const res = await origCopyHtml.call(this, a, b, nextOpts);
+        if (res && typeof res.querySelectorAll === 'function') {
+          const folded = res.querySelectorAll('.__gem-block-folded, .__gem-li-folded');
+          for (let j = 0; j < folded.length; j++) {
+            folded[j].classList.remove('__gem-block-folded', '__gem-li-folded');
+            folded[j].style.removeProperty('min-height');
+          }
+        }
+        return res;
+      };
+      wrappedCopyHtml.__gemPatched = true;
+      ns[key] = wrappedCopyHtml;
+      copyPatched = true;
+      if (detachCopyTrigger) detachCopyTrigger();
+      teardowns.push(() => {
+        if (ns[key] === wrappedCopyHtml) ns[key] = origCopyHtml;
+      });
+      return true;
+    }
+    return false;
+  }
+
+  function installCopyFastPath() {
+    if (tryPatchCopyHtmlInliner()) return;
+    const COPY_BTN_SEL =
+      'copy-button, button[data-test-id="copy-button"], button[aria-label*="Copy"], button[aria-label*="複製"], button[aria-label*="复制"], button[aria-label*="コピー"]';
+    const detach = () => {
+      pageDoc.removeEventListener('pointerdown', onTrigger, true);
+      pageDoc.removeEventListener('click', onTrigger, true);
+      pageDoc.removeEventListener('keydown', onKeyTrigger, true);
+      if (detachCopyTrigger === detach) detachCopyTrigger = null;
+    };
+    const onTrigger = (ev) => {
+      if (copyPatched) {
+        detach();
+        return;
+      }
+      const t = ev && ev.target instanceof Element ? ev.target : ev && ev.target && ev.target.parentElement;
+      if (!t || !t.closest || !t.closest(COPY_BTN_SEL)) return;
+      tryPatchCopyHtmlInliner();
+    };
+    const onKeyTrigger = (ev) => {
+      if (!ev || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      onTrigger(ev);
+    };
+    detachCopyTrigger = detach;
+    pageDoc.addEventListener('pointerdown', onTrigger, true);
+    pageDoc.addEventListener('click', onTrigger, true);
+    pageDoc.addEventListener('keydown', onKeyTrigger, true);
+    teardowns.push(detach);
+  }
+
   installReplaceWithFastPath();
   installLargePasteBoost();
+  installCopyFastPath();
   let katexDone = installKatexCache();
   let closureDone = installClosureHooks();
 
-  if (!katexDone || !closureDone) {
+  if (!katexDone || !closureDone || !copyPatched) {
     let attempts = 0;
     retryTimer = pageWin.setInterval(() => {
       if (stopped) return;
@@ -960,7 +1045,8 @@ function installGeminiStreamOptimizer(pageWin) {
       const needsKatex = !katexDone || (pageWin.katex && pageWin.katex.render && !pageWin.katex.render.__gemPatched);
       if (needsKatex) katexDone = installKatexCache();
       if (!closureDone) closureDone = installClosureHooks();
-      if ((katexDone && closureDone) || attempts >= 120) {
+      if (!copyPatched) tryPatchCopyHtmlInliner();
+      if ((katexDone && closureDone && copyPatched) || attempts >= 120) {
         pageWin.clearInterval(retryTimer);
         retryTimer = null;
       }
